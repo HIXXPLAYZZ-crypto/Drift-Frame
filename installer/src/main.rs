@@ -452,6 +452,29 @@ fn pt_in(r: &RECT, x: i32, y: i32) -> bool {
     x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
 }
 
+fn apply_immersive_dark_mode(hwnd: HWND) {
+    let dark: i32 = 1;
+    unsafe {
+        // Attribute 20 works on Windows 10 20H1 (19041)+ and Windows 11;
+        // Attribute 19 works on Windows 10 1809-1909 (17763-18363).
+        if DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark as *const _ as *const _,
+            std::mem::size_of::<i32>() as u32,
+        )
+        .is_err()
+        {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(19),
+                &dark as *const _ as *const _,
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+    }
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let ptr = windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
         hwnd,
@@ -472,13 +495,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         ui.font_body = make_font("Segoe UI", ui.s(13), 400);
         ui.font_body_bold = make_font("Segoe UI", ui.s(13), 600);
         ui.font_small = make_font("Segoe UI", ui.s(12), 400);
-        let dark: i32 = 1;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &dark as *const _ as *const _,
-            std::mem::size_of::<i32>() as u32,
-        );
+        apply_immersive_dark_mode(hwnd);
         return LRESULT(0);
     }
 
@@ -518,7 +535,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             );
             draw_txt(
                 dc,
-                "Native Windows 11 x64 live video wallpaper · Per-user install (no admin required)",
+                "Native Windows 10/11 x64 live video wallpaper · Per-user install (no admin required)",
                 RECT { left: pad, top: pad + ui.s(34), right: w - pad, bottom: pad + ui.s(54) },
                 ui.font_small,
                 C_MUTED,

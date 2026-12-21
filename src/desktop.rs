@@ -33,12 +33,12 @@ use windows::Win32::Graphics::Gdi::{
     MONITORINFOEXW, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetWindowRect, IsWindow,
-    SendMessageTimeoutW, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW,
-    GWL_EXSTYLE, GWL_STYLE, SMTO_NORMAL, SPIF_SENDCHANGE, SPI_SETDESKWALLPAPER, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WS_CHILD,
-    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DISABLED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetParent, GetWindow, GetWindowRect,
+    IsWindow, SendMessageTimeoutW, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, SMTO_ABORTIFHUNG, SMTO_NORMAL,
+    SPIF_SENDCHANGE, SPI_SETDESKWALLPAPER, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    WS_DISABLED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const PROGMAN_SPAWN_WORKER_MSG: u32 = 0x052C;
@@ -196,28 +196,29 @@ fn find_worker_window_classic() -> Option<(HWND, HWND)> {
     }
 }
 
-pub fn probe_desktop_target(preferred_monitor: Option<&str>) -> Result<DesktopAttachInfo, String> {
-    let progman = find_progman().ok_or_else(|| {
-        "Explorer Progman window not found. Desktop may not be initialized.".to_string()
-    })?;
+pub fn is_valid_window(hwnd: HWND) -> bool {
+    !hwnd.0.is_null() && unsafe { IsWindow(hwnd).as_bool() }
+}
 
-    // Ask Explorer to ensure the desktop WorkerW layer exists (undocumented message).
+fn spawn_workerw(progman: HWND, wparam: usize, lparam: isize) {
     let mut result: usize = 0;
     let _ = unsafe {
         SendMessageTimeoutW(
             progman,
             PROGMAN_SPAWN_WORKER_MSG,
-            WPARAM(0xD),
-            LPARAM(0x1),
-            SMTO_NORMAL,
+            WPARAM(wparam),
+            LPARAM(lparam),
+            SMTO_NORMAL | SMTO_ABORTIFHUNG,
             1000,
             Some(&mut result),
         )
     };
+}
 
-    let mon = select_monitor(preferred_monitor)
-        .ok_or_else(|| "No active display monitor found.".to_string())?;
-
+fn find_desktop_target_once(
+    progman: HWND,
+    mon: &MonitorRect,
+) -> Option<DesktopAttachInfo> {
     // Mode 1: Raised Desktop (Windows 11 24H2+ / Build 26100+ / 26300).
     if let Ok(defview) =
         unsafe { FindWindowExW(progman, HWND::default(), w!("SHELLDLL_DefView"), PCWSTR::null()) }
@@ -234,7 +235,7 @@ pub fn probe_desktop_target(preferred_monitor: Option<&str>) -> Result<DesktopAt
             let x = mon.left - pr.left;
             let y = mon.top - pr.top;
 
-            return Ok(DesktopAttachInfo {
+            return Some(DesktopAttachInfo {
                 mode: AttachMode::RaisedDesktopProgman,
                 progman: progman.0 as isize,
                 defview: defview.0 as isize,
@@ -248,13 +249,13 @@ pub fn probe_desktop_target(preferred_monitor: Option<&str>) -> Result<DesktopAt
         }
     }
 
-    // Mode 2: Classic Desktop (Windows 10 / Windows 11 < 24H2).
+    // Mode 2: Classic Desktop (Windows 10 1809-22H2 / Windows 11 < 24H2).
     if let Some((defview, workerw)) = find_worker_window_classic() {
         let mut wr = RECT::default();
         let _ = unsafe { GetWindowRect(workerw, &mut wr) };
         let x = mon.left - wr.left;
         let y = mon.top - wr.top;
-        return Ok(DesktopAttachInfo {
+        return Some(DesktopAttachInfo {
             mode: AttachMode::ClassicWorkerW,
             progman: progman.0 as isize,
             defview: defview.0 as isize,
@@ -267,7 +268,51 @@ pub fn probe_desktop_target(preferred_monitor: Option<&str>) -> Result<DesktopAt
         });
     }
 
-    Err("Could not locate SHELLDLL_DefView / WorkerW desktop attachment host.".to_string())
+    None
+}
+
+fn is_window_below_sibling(upper: HWND, candidate: HWND) -> bool {
+    unsafe {
+        let mut cur = GetWindow(upper, GW_HWNDNEXT).unwrap_or_default();
+        let mut steps = 0usize;
+        while !cur.0.is_null() && steps < 256 {
+            if cur == candidate {
+                return true;
+            }
+            cur = GetWindow(cur, GW_HWNDNEXT).unwrap_or_default();
+            steps += 1;
+        }
+    }
+    false
+}
+
+pub fn probe_desktop_target(preferred_monitor: Option<&str>) -> Result<DesktopAttachInfo, String> {
+    let progman = find_progman().ok_or_else(|| {
+        "E_PROGMAN_NOT_FOUND: Explorer Progman window not found. Desktop may not be initialized."
+            .to_string()
+    })?;
+
+    let mon = select_monitor(preferred_monitor)
+        .ok_or_else(|| "E_NO_MONITOR: No active display monitor found.".to_string())?;
+
+    // Ask Explorer to ensure the desktop WorkerW layer exists (undocumented message).
+    // Route A: wParam=0xD, lParam=0x1 (Windows 10 1903+ & Windows 11).
+    spawn_workerw(progman, 0xD, 0x1);
+    if let Some(info) = find_desktop_target_once(progman, &mon) {
+        return Ok(info);
+    }
+
+    // Route B fallback: wParam=0, lParam=0 (older Windows 10 builds such as 1809 LTSC
+    // or freshly restarted Explorer shells).
+    spawn_workerw(progman, 0, 0);
+    if let Some(info) = find_desktop_target_once(progman, &mon) {
+        return Ok(info);
+    }
+
+    Err(
+        "E_DEFVIEW_NOT_FOUND: Could not locate SHELLDLL_DefView / WorkerW desktop attachment host."
+            .to_string(),
+    )
 }
 
 /// Attaches an already-created wallpaper window behind desktop icons with
@@ -276,13 +321,19 @@ pub fn attach_wallpaper_window(
     hwnd: HWND,
     preferred_monitor: Option<&str>,
 ) -> Result<DesktopAttachInfo, String> {
+    if !is_valid_window(hwnd) {
+        return Err("E_TARGET_INVALID: Wallpaper surface window is no longer valid.".to_string());
+    }
     let info = probe_desktop_target(preferred_monitor)?;
     let host = HWND(info.host_parent as *mut _);
     let defview = HWND(info.defview as *mut _);
 
     unsafe {
-        if !IsWindow(host).as_bool() {
-            return Err("Desktop host window became invalid before attachment.".to_string());
+        if !is_valid_window(host) {
+            return Err(
+                "E_HOST_INVALID: Desktop host window became invalid before attachment."
+                    .to_string(),
+            );
         }
 
         // Convert to disabled child window so it never steals clicks or keyboard focus.
@@ -297,7 +348,10 @@ pub fn attach_wallpaper_window(
         if prev.is_err() {
             // Revert to non-visible popup so we never cover the user's desktop.
             SetWindowLongPtrW(hwnd, GWL_STYLE, WS_POPUP.0 as isize);
-            return Err("SetParent to desktop host failed; normal desktop preserved.".to_string());
+            return Err(
+                "E_SETPARENT_FAILED: SetParent to desktop host failed; normal desktop preserved."
+                    .to_string(),
+            );
         }
 
         let insert_after = match info.mode {
@@ -314,13 +368,32 @@ pub fn attach_wallpaper_window(
             info.height,
             SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
         )
-        .map_err(|e| format!("SetWindowPos on desktop host failed: {e}"))?;
+        .map_err(|e| format!("E_SETWINDOWPOS_FAILED: SetWindowPos on desktop host failed: {e}"))?;
 
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
-        // Verify attachment really placed us under the intended host.
-        let cls = get_window_class(hwnd);
-        let _ = cls;
+        // Verify attachment really placed us under the intended host and behind icons.
+        let actual_parent = GetParent(hwnd).unwrap_or_default();
+        if actual_parent != host {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            let _ = SetParent(hwnd, HWND::default());
+            SetWindowLongPtrW(hwnd, GWL_STYLE, WS_POPUP.0 as isize);
+            return Err(
+                "E_PARENT_VERIFY_FAILED: Attached parent did not match desktop host; desktop preserved."
+                    .to_string(),
+            );
+        }
+        if info.mode == AttachMode::RaisedDesktopProgman
+            && !is_window_below_sibling(defview, hwnd)
+        {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            let _ = SetParent(hwnd, HWND::default());
+            SetWindowLongPtrW(hwnd, GWL_STYLE, WS_POPUP.0 as isize);
+            return Err(
+                "E_ZORDER_VERIFY_FAILED: Wallpaper window was not placed behind desktop icons; desktop preserved."
+                    .to_string(),
+            );
+        }
     }
 
     Ok(info)
@@ -332,12 +405,15 @@ pub fn refresh_wallpaper_bounds(
     info: &DesktopAttachInfo,
     preferred_monitor: Option<&str>,
 ) -> Result<DesktopAttachInfo, String> {
+    if !is_valid_window(hwnd) {
+        return Err("E_TARGET_INVALID: Wallpaper surface window is no longer valid.".to_string());
+    }
     let host = HWND(info.host_parent as *mut _);
-    if !unsafe { IsWindow(host).as_bool() } {
+    if !is_valid_window(host) {
         return attach_wallpaper_window(hwnd, preferred_monitor);
     }
     let mon = select_monitor(preferred_monitor)
-        .ok_or_else(|| "No active display monitor found.".to_string())?;
+        .ok_or_else(|| "E_NO_MONITOR: No active display monitor found.".to_string())?;
     let mut hr = RECT::default();
     let _ = unsafe { GetWindowRect(host, &mut hr) };
     let x = mon.left - hr.left;

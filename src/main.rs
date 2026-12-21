@@ -73,7 +73,8 @@ use config::{
 };
 use converter::ConverterHandle;
 use desktop::{
-    attach_wallpaper_window, refresh_wallpaper_bounds, restore_normal_desktop, DesktopAttachInfo,
+    attach_wallpaper_window, is_valid_window, refresh_wallpaper_bounds, restore_normal_desktop,
+    DesktopAttachInfo,
 };
 use foreground::{
     classify_foreground_detailed, is_fullscreen_foreground, ForegroundMonitor, ForegroundState,
@@ -224,6 +225,26 @@ fn pt_in_rect(r: &RECT, x: i32, y: i32) -> bool {
     x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
 }
 
+#[repr(C)]
+struct OsVersionInfoExW {
+    dw_os_version_info_size: u32,
+    dw_major_version: u32,
+    dw_minor_version: u32,
+    dw_build_number: u32,
+    dw_platform_id: u32,
+    sz_csd_version: [u16; 128],
+    w_service_pack_major: u16,
+    w_service_pack_minor: u16,
+    w_suite_mask: u16,
+    w_product_type: u8,
+    w_reserved: u8,
+}
+
+#[link(name = "ntdll")]
+extern "system" {
+    fn RtlGetVersion(lpVersionInformation: *mut OsVersionInfoExW) -> i32;
+}
+
 extern "system" {
     fn SetDllDirectoryW(lpPathName: *const u16) -> i32;
     fn OpenClipboard(hWndNewOwner: *mut std::ffi::c_void) -> i32;
@@ -233,6 +254,171 @@ extern "system" {
     fn GlobalAlloc(uFlags: u32, dwBytes: usize) -> *mut std::ffi::c_void;
     fn GlobalLock(hMem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
     fn GlobalUnlock(hMem: *mut std::ffi::c_void) -> i32;
+}
+
+/// Uses `RtlGetVersion` (not `GetVersionExW`, which lies on Win10/11) plus the
+/// read-only `UBR` registry DWORD to report the true Windows build string.
+fn windows_version_string() -> String {
+    let mut info: OsVersionInfoExW = unsafe { std::mem::zeroed() };
+    info.dw_os_version_info_size = std::mem::size_of::<OsVersionInfoExW>() as u32;
+    let status = unsafe { RtlGetVersion(&mut info) };
+    if status != 0 {
+        return "unknown".to_string();
+    }
+    let ubr = read_windows_ubr();
+    if let Some(u) = ubr {
+        format!(
+            "{}.{}.{}.{}",
+            info.dw_major_version, info.dw_minor_version, info.dw_build_number, u
+        )
+    } else {
+        format!(
+            "{}.{}.{}",
+            info.dw_major_version, info.dw_minor_version, info.dw_build_number
+        )
+    }
+}
+
+fn read_windows_ubr() -> Option<u32> {
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
+        REG_VALUE_TYPE,
+    };
+    let subkey = wide_null("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
+    let val_name = wide_null("UBR");
+    let mut hkey = HKEY::default();
+    let ok = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey.as_ptr()),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+    };
+    if ok.is_err() {
+        return None;
+    }
+    let mut data: u32 = 0;
+    let mut len: u32 = std::mem::size_of::<u32>() as u32;
+    let mut ty = REG_VALUE_TYPE(0);
+    let q = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(val_name.as_ptr()),
+            None,
+            Some(&mut ty),
+            Some(&mut data as *mut _ as *mut u8),
+            Some(&mut len),
+        )
+    };
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    if q.is_ok() {
+        Some(data)
+    } else {
+        None
+    }
+}
+
+fn apply_immersive_dark_mode(hwnd: HWND) {
+    let dark: i32 = 1;
+    unsafe {
+        // Attr 20 works on Win10 20H1 (19041)+ and Win11; attr 19 covers Win10 1809-1909.
+        if DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark as *const _ as *const _,
+            std::mem::size_of::<i32>() as u32,
+        )
+        .is_err()
+        {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(19),
+                &dark as *const _ as *const _,
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+    }
+}
+
+const REQUIRED_RUNTIME_FILES: &[&str] = &[
+    "LiveWallpaper.exe",
+    "ffmpeg.exe",
+    "avcodec-62.dll",
+    "avformat-62.dll",
+    "avutil-60.dll",
+    "swscale-9.dll",
+    "swresample-6.dll",
+    "avfilter-11.dll",
+    "avdevice-62.dll",
+];
+
+fn check_runtime_deps() -> (bool, String, Vec<&'static str>) {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    let mut missing = Vec::new();
+    let mut detail = String::new();
+    for &f in REQUIRED_RUNTIME_FILES {
+        let present = exe_dir
+            .as_ref()
+            .map(|d| d.join(f).is_file())
+            .unwrap_or(false);
+        if !present {
+            missing.push(f);
+        }
+        detail.push_str(&format!("  {f}: {}\n", if present { "ok" } else { "MISSING" }));
+    }
+    (missing.is_empty(), detail, missing)
+}
+
+fn extract_error_code(msg: &str) -> String {
+    for tok in msg.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '=') {
+        if tok.starts_with("E_") && tok.len() >= 4 {
+            return tok.to_string();
+        }
+        if tok.starts_with("hr=0x") && tok.len() >= 7 {
+            return tok.to_string();
+        }
+    }
+    if let Some(pos) = msg.find("0x") {
+        let end = msg[pos..]
+            .find(|c: char| !c.is_ascii_hexdigit() && c != 'x' && c != 'X')
+            .map(|o| pos + o)
+            .unwrap_or(msg.len());
+        if end - pos >= 4 {
+            return format!("hr={}", &msg[pos..end]);
+        }
+    }
+    "E_UNSPECIFIED".to_string()
+}
+
+#[derive(Debug, Clone)]
+struct StartupStages {
+    runtime_deps: String,
+    video_probe: String,
+    first_decoded_frame: String,
+    desktop_attach: String,
+    first_visible_frame: String,
+    failed_stage: Option<String>,
+    error_code: Option<String>,
+}
+
+impl Default for StartupStages {
+    fn default() -> Self {
+        Self {
+            runtime_deps: "pending".to_string(),
+            video_probe: "not_run".to_string(),
+            first_decoded_frame: "not_run".to_string(),
+            desktop_attach: "pending".to_string(),
+            first_visible_frame: "not_run".to_string(),
+            failed_stage: None,
+            error_code: None,
+        }
+    }
 }
 
 /// Ensures Windows loads companion FFmpeg DLLs strictly from the install directory,
@@ -296,6 +482,7 @@ struct SharedState {
     sw_fallback_used: bool,
     last_apply_error: Option<String>,
     diag_copied_until: Option<Instant>,
+    startup_stages: StartupStages,
 }
 
 struct AppCore {
@@ -480,6 +667,11 @@ impl AppCore {
             let mut st = self.state.lock();
             st.last_apply_error = Some(err.clone());
             st.status_message = err.clone();
+            st.startup_stages.desktop_attach = format!("failed ({})", extract_error_code(&err));
+            st.startup_stages.failed_stage = Some("desktop_attach".to_string());
+            st.startup_stages.error_code = Some(extract_error_code(&err));
+            drop(st);
+            self.write_startup_log();
             return Err(err);
         }
 
@@ -493,10 +685,22 @@ impl AppCore {
             let mut st = self.state.lock();
             st.last_apply_error = Some(err.clone());
             st.status_message = err.clone();
+            st.startup_stages.video_probe = format!("failed ({})", extract_error_code(&err));
+            st.startup_stages.failed_stage = Some("video_probe".to_string());
+            st.startup_stages.error_code = Some(extract_error_code(&err));
             if persist_as_source && st.config.video_path.as_deref() == Some(path.as_str()) {
                 st.missing_file = !Path::new(&path).is_file();
             }
+            drop(st);
+            self.write_startup_log();
             return Err(err);
+        }
+        {
+            let mut st = self.state.lock();
+            st.startup_stages.video_probe = format!(
+                "ok ({} {}x{} @ {:.2} fps)",
+                info.codec, info.width, info.height, info.fps
+            );
         }
 
         let effective_end = trim_end.filter(|&e| {
@@ -510,10 +714,15 @@ impl AppCore {
         let load_res = {
             let r_guard = self.renderer.lock();
             let Some(ref r) = *r_guard else {
-                let err = "GPU playback engine is not ready — click Retry to reconnect.".to_string();
+                let err = "E_RENDERER_MISSING: GPU playback engine is not ready — click Retry to reconnect.".to_string();
                 let mut st = self.state.lock();
                 st.last_apply_error = Some(err.clone());
                 st.status_message = err.clone();
+                st.startup_stages.first_decoded_frame = "failed (E_RENDERER_MISSING)".to_string();
+                st.startup_stages.failed_stage = Some("first_decoded_frame".to_string());
+                st.startup_stages.error_code = Some("E_RENDERER_MISSING".to_string());
+                drop(st);
+                self.write_startup_log();
                 return Err(err);
             };
             r.load_sync(
@@ -531,6 +740,12 @@ impl AppCore {
                 let mut st = self.state.lock();
                 st.last_apply_error = Some(err.clone());
                 st.status_message = format!("Apply failed — previous wallpaper kept ({err})");
+                st.startup_stages.first_decoded_frame =
+                    format!("failed ({})", extract_error_code(&err));
+                st.startup_stages.failed_stage = Some("first_decoded_frame".to_string());
+                st.startup_stages.error_code = Some(extract_error_code(&err));
+                drop(st);
+                self.write_startup_log();
                 return Err(err);
             }
         };
@@ -565,6 +780,13 @@ impl AppCore {
             st.pending = None;
             st.last_apply_error = None;
             st.sw_fallback_used = !started.hw_accel;
+            st.startup_stages.first_decoded_frame = if started.hw_accel {
+                format!("ok (hw: {})", started.decoder_name)
+            } else {
+                format!("ok (sw_fallback: {})", started.decoder_name)
+            };
+            st.startup_stages.failed_stage = None;
+            st.startup_stages.error_code = None;
             st.status_message = if !started.hw_accel {
                 format!(
                     "Applied {} (software decode fallback)",
@@ -578,23 +800,100 @@ impl AppCore {
 
         // Respect foreground/lock/manual pause immediately after loading!
         self.apply_pause_state();
+        self.refresh_first_visible_stage();
+        self.write_startup_log();
         Ok(())
     }
 
+    fn ensure_live_wallpaper_window(&self) -> (HWND, bool) {
+        let existing = HWND(*self.wp_hwnd.lock() as *mut _);
+        if is_valid_window(existing) {
+            return (existing, false);
+        }
+        // Explorer restart destroys child windows parented to Progman/WorkerW.
+        // Recreate cleanly on the caller (UI) thread so there is never a duplicate.
+        unsafe {
+            let hinst = GetModuleHandleW(None).unwrap_or_default();
+            let wp_cls = w!("DriftframeSurfaceWnd");
+            let fresh = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
+                wp_cls,
+                w!("DriftframeSurface"),
+                WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN | WS_DISABLED,
+                0,
+                0,
+                1920,
+                1080,
+                None,
+                None,
+                hinst,
+                None,
+            )
+            .unwrap_or_default();
+            *self.wp_hwnd.lock() = fresh.0 as isize;
+            (fresh, true)
+        }
+    }
+
+    fn refresh_first_visible_stage(&self) {
+        let pb = self
+            .renderer
+            .lock()
+            .as_ref()
+            .map(|r| r.metrics())
+            .unwrap_or_default();
+        let mut st = self.state.lock();
+        if pb.total_frames > 0 && pb.failed_presents == 0 {
+            let hr = pb.last_present_hr.as_deref().unwrap_or("0x00000000");
+            st.startup_stages.first_visible_frame = format!("ok (hr={hr})");
+            if st.startup_stages.failed_stage.as_deref() == Some("first_visible_frame") {
+                st.startup_stages.failed_stage = None;
+                st.startup_stages.error_code = None;
+            }
+        } else if pb.failed_presents > 0 {
+            let hr = pb.last_present_hr.as_deref().unwrap_or("0xFFFFFFFF");
+            st.startup_stages.first_visible_frame = format!("failed (hr={hr})");
+            st.startup_stages.failed_stage = Some("first_visible_frame".to_string());
+            st.startup_stages.error_code = Some(format!("hr={hr}"));
+        } else if pb.paused {
+            let reason = pb.pause_reason.as_deref().unwrap_or("paused");
+            st.startup_stages.first_visible_frame = format!("pending_paused ({reason})");
+        }
+    }
+
+    fn write_startup_log(&self) {
+        let text = self.build_sanitized_diagnostics();
+        if let Some(base) = std::env::var_os("LOCALAPPDATA") {
+            let dir = Path::new(&base).join("LiveWallpaper");
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(dir.join("startup.log"), text);
+        }
+    }
+
     fn retry_attach_and_restore(&self) -> Result<(), String> {
-        let wp = HWND(*self.wp_hwnd.lock() as *mut _);
+        let (wp, recreated) = self.ensure_live_wallpaper_window();
         let pref = self.state.lock().config.monitor.clone();
         match attach_wallpaper_window(wp, pref.as_deref()) {
             Ok(info) => {
                 let mut r_guard = self.renderer.lock();
+                if recreated {
+                    // Old swapchain was bound to the destroyed HWND; rebuild cleanly.
+                    *r_guard = None;
+                }
                 if r_guard.is_none() {
                     match RendererHandle::spawn(wp, info.width as u32, info.height as u32) {
                         Ok(r) => *r_guard = Some(r),
                         Err(e) => {
+                            let code = extract_error_code(&e);
                             let mut st = self.state.lock();
                             st.attach_info = Some(info);
                             st.attach_error = Some(format!("GPU renderer failed: {e}"));
                             st.last_apply_error = st.attach_error.clone();
+                            st.startup_stages.failed_stage = Some("d3d_init".to_string());
+                            st.startup_stages.error_code = Some(code);
+                            drop(st);
+                            drop(r_guard);
+                            self.write_startup_log();
                             return Err(e);
                         }
                     }
@@ -607,6 +906,11 @@ impl AppCore {
                 drop(r_guard);
                 {
                     let mut st = self.state.lock();
+                    st.startup_stages.desktop_attach = format!("ok ({})", info.mode.as_str());
+                    if st.startup_stages.failed_stage.as_deref() == Some("desktop_attach") {
+                        st.startup_stages.failed_stage = None;
+                        st.startup_stages.error_code = None;
+                    }
                     st.attach_info = Some(info);
                     st.attach_error = None;
                     st.last_apply_error = None;
@@ -615,14 +919,22 @@ impl AppCore {
                 }
                 self.restore_saved_wallpaper();
                 self.refresh_foreground_state();
+                self.refresh_first_visible_stage();
+                self.write_startup_log();
                 Ok(())
             }
             Err(e) => {
+                let code = extract_error_code(&e);
                 let mut st = self.state.lock();
                 st.attach_info = None;
                 st.attach_error = Some(e.clone());
                 st.last_apply_error = Some(e.clone());
+                st.startup_stages.desktop_attach = format!("failed ({code})");
+                st.startup_stages.failed_stage = Some("desktop_attach".to_string());
+                st.startup_stages.error_code = Some(code);
                 st.status_message = format!("Desktop attach failed: {e}");
+                drop(st);
+                self.write_startup_log();
                 Err(e)
             }
         }
@@ -636,28 +948,7 @@ impl AppCore {
             .as_ref()
             .map(|r| r.metrics())
             .unwrap_or_default();
-        let exe_dir = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.to_path_buf()));
-        let required_files = [
-            "LiveWallpaper.exe",
-            "ffmpeg.exe",
-            "avcodec-62.dll",
-            "avformat-62.dll",
-            "avutil-60.dll",
-            "swscale-9.dll",
-            "swresample-6.dll",
-            "avfilter-11.dll",
-            "avdevice-62.dll",
-        ];
-        let mut dll_status = String::new();
-        for f in required_files {
-            let present = exe_dir
-                .as_ref()
-                .map(|d| d.join(f).is_file())
-                .unwrap_or(false);
-            dll_status.push_str(&format!("  {f}: {}\n", if present { "ok" } else { "MISSING" }));
-        }
+        let (_deps_ok, dll_status, _missing) = check_runtime_deps();
         let attach_mode = st
             .attach_info
             .as_ref()
@@ -674,12 +965,31 @@ impl AppCore {
             ForegroundState::AppInFront(c) => format!("app_in_front:{c}"),
         };
         let os_arch = std::env::consts::ARCH;
+        let win_ver = windows_version_string();
+        let failed_stage = st.startup_stages.failed_stage.as_deref().unwrap_or("none");
+        let error_code = st.startup_stages.error_code.as_deref().unwrap_or("none");
+        let visible_stage = if pb.total_frames > 0 && pb.failed_presents == 0 {
+            format!("ok (hr={})", pb.last_present_hr.as_deref().unwrap_or("0x00000000"))
+        } else if pb.failed_presents > 0 {
+            format!("failed (hr={})", pb.last_present_hr.as_deref().unwrap_or("0xFFFFFFFF"))
+        } else {
+            st.startup_stages.first_visible_frame.clone()
+        };
         // Strictly excludes API tokens, usernames, and personal file paths.
         format!(
             "Driftframe Diagnostics (sanitized — no tokens or file paths)\n\
 app_version: 0.1.0\n\
+windows_version: {win_ver}\n\
 arch: {os_arch}\n\
+failed_stage: {failed_stage}\n\
+error_code: {error_code}\n\
 ffmpeg_version: {}\n\
+startup_stages:\n\
+  runtime_deps: {}\n\
+  video_probe: {}\n\
+  first_decoded_frame: {}\n\
+  desktop_attach: {}\n\
+  first_visible_frame: {visible_stage}\n\
 attached: {attached}\n\
 attach_mode: {attach_mode}\n\
 attach_error: {attach_err}\n\
@@ -708,6 +1018,10 @@ last_present_hr: {}\n\
 private_commit_mb: {:.2}\n\
 bundled_runtime_files:\n{dll_status}",
             probe::ffmpeg_version(),
+            st.startup_stages.runtime_deps,
+            st.startup_stages.video_probe,
+            st.startup_stages.first_decoded_frame,
+            st.startup_stages.desktop_attach,
             st.config.video_path.is_some(),
             st.missing_file,
             st.manual_paused,
@@ -2699,14 +3013,8 @@ unsafe extern "system" fn ui_wndproc(
         ui.font_small = make_font("Segoe UI", ui.s(13), 400);
         ui.font_small_bold = make_font("Segoe UI", ui.s(13), 600);
 
-        // Enable Windows 11 dark title bar (matte black aesthetic).
-        let dark: i32 = 1;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &dark as *const _ as *const _,
-            std::mem::size_of::<i32>() as u32,
-        );
+        // Enable Windows 10/11 dark title bar (attr 20 with Win10 1809-1909 attr 19 fallback).
+        apply_immersive_dark_mode(hwnd);
 
         let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
         // Event-driven foreground monitor (zero polling!).
@@ -2923,35 +3231,30 @@ unsafe extern "system" fn ui_wndproc(
                     let _ = InvalidateRect(hwnd, None, false);
                 }
             } else if wparam.0 == TIMER_RECOVER_ID {
-                let mut st = ui.core.state.lock();
-                if st.recovery_attempts >= 5 {
-                    let _ = KillTimer(hwnd, TIMER_RECOVER_ID);
-                    st.status_message = "Desktop reattachment stopped after 5 retries.".to_string();
-                    return LRESULT(0);
-                }
-                st.recovery_attempts += 1;
-                let pref = st.config.monitor.clone();
-                drop(st);
-                let wp = HWND(*ui.core.wp_hwnd.lock() as *mut _);
-                match attach_wallpaper_window(wp, pref.as_deref()) {
-                    Ok(info) => {
+                let attempts = {
+                    let mut st = ui.core.state.lock();
+                    if st.recovery_attempts >= 5 {
                         let _ = KillTimer(hwnd, TIMER_RECOVER_ID);
-                        let mut st = ui.core.state.lock();
-                        st.attach_info = Some(info.clone());
-                        st.attach_error = None;
-                        st.recovery_attempts = 0;
+                        st.status_message = "Desktop reattachment stopped after 5 retries.".to_string();
                         drop(st);
-                        if let Some(ref r) = *ui.core.renderer.lock() {
-                            r.send(RenderCmd::Resize {
-                                width: info.width as u32,
-                                height: info.height as u32,
-                            });
-                        }
-                        ui.core.refresh_foreground_state();
+                        ui.core.write_startup_log();
+                        return LRESULT(0);
+                    }
+                    st.recovery_attempts += 1;
+                    st.recovery_attempts
+                };
+                match ui.core.retry_attach_and_restore() {
+                    Ok(()) => {
+                        let _ = KillTimer(hwnd, TIMER_RECOVER_ID);
                         let _ = InvalidateRect(hwnd, None, false);
                     }
-                    Err(e) => {
-                        ui.core.state.lock().attach_error = Some(e);
+                    Err(_e) => {
+                        if attempts >= 5 {
+                            let _ = KillTimer(hwnd, TIMER_RECOVER_ID);
+                            ui.core.state.lock().status_message =
+                                "Desktop reattachment stopped after 5 retries.".to_string();
+                            ui.core.write_startup_log();
+                        }
                     }
                 }
             }
@@ -3155,6 +3458,7 @@ fn run_cli_prove_desktop() -> i32 {
                     "click_through_httransparent": transparent,
                     "no_activate": no_activate,
                     "ws_disabled": disabled,
+                    "windows_version": windows_version_string(),
                     "ffmpeg_version": probe::ffmpeg_version(),
                 });
                 println!("{}", serde_json::to_string_pretty(&out).unwrap());
@@ -3288,6 +3592,22 @@ fn main() {
                 sw_fallback_used: false,
                 last_apply_error: None,
                 diag_copied_until: None,
+                startup_stages: {
+                    let (deps_ok, _detail, missing) = check_runtime_deps();
+                    let mut ss = StartupStages::default();
+                    if deps_ok {
+                        ss.runtime_deps = format!(
+                            "ok ({}/{})",
+                            REQUIRED_RUNTIME_FILES.len(),
+                            REQUIRED_RUNTIME_FILES.len()
+                        );
+                    } else {
+                        ss.runtime_deps = format!("missing: {}", missing.join(", "));
+                        ss.failed_stage = Some("runtime_deps".to_string());
+                        ss.error_code = Some("E_MISSING_RUNTIME".to_string());
+                    }
+                    ss
+                },
             }),
             renderer: Mutex::new(None),
             converter: Arc::new(ConverterHandle::new()),
@@ -3410,10 +3730,12 @@ fn main() {
                     Ok(info) => (Some(info), None),
                     Err(e) => (None, Some(e)),
                 };
+            let mut d3d_err: Option<String> = None;
             let renderer = if let Some(ref info) = attach_info {
                 match RendererHandle::spawn(wp, info.width as u32, info.height as u32) {
                     Ok(r) => Some(r),
                     Err(e) => {
+                        d3d_err = Some(e.clone());
                         let _ = MessageBoxW(
                             HWND::default(),
                             PCWSTR(
@@ -3431,14 +3753,32 @@ fn main() {
             };
             {
                 let mut st = bg_core.state.lock();
+                if let Some(ref info) = attach_info {
+                    st.startup_stages.desktop_attach = format!("ok ({})", info.mode.as_str());
+                } else if let Some(ref e) = attach_error {
+                    let code = extract_error_code(e);
+                    st.startup_stages.desktop_attach = format!("failed ({code})");
+                    if st.startup_stages.failed_stage.is_none() {
+                        st.startup_stages.failed_stage = Some("desktop_attach".to_string());
+                        st.startup_stages.error_code = Some(code);
+                    }
+                }
+                if let Some(ref de) = d3d_err {
+                    let code = extract_error_code(de);
+                    st.startup_stages.failed_stage = Some("d3d_init".to_string());
+                    st.startup_stages.error_code = Some(code);
+                    st.last_apply_error = Some(de.clone());
+                }
                 st.attach_info = attach_info;
-                st.attach_error = attach_error;
+                st.attach_error = attach_error.or(d3d_err);
             }
             *bg_core.renderer.lock() = renderer;
             // Ensure pause state reflects current foreground BEFORE loading video so
             // the decoder never starts ticking while Driftframe UI is in front.
             bg_core.apply_pause_state();
             bg_core.restore_saved_wallpaper();
+            bg_core.refresh_first_visible_stage();
+            bg_core.write_startup_log();
             let uih = HWND(*bg_core.ui_hwnd.lock() as *mut _);
             if !uih.0.is_null() {
                 let _ = PostMessageW(uih, WM_API_SYNC, WPARAM(0), LPARAM(0));

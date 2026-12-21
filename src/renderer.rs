@@ -13,8 +13,8 @@ static ACTIVE_RENDERERS: AtomicU32 = AtomicU32::new(0);
 use windows::core::Interface;
 use windows::Win32::Foundation::{HANDLE, HWND};
 use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
-    D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+    D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_11_0,
+    D3D_FEATURE_LEVEL_11_1, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
@@ -35,8 +35,9 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIFactory6, IDXGISwapChain1,
-    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, DXGI_PRESENT, DXGI_SCALING_STRETCH,
-    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, DXGI_PRESENT, DXGI_SCALING_NONE, DXGI_SCALING_STRETCH,
+    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_DISCARD, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::System::Threading::{
     CreateWaitableTimerExW, SetWaitableTimer, WaitForSingleObject,
@@ -208,43 +209,111 @@ fn should_stage_loop_prebuffer(_cur_pos_sec: f64, _trim_start: f64, _trim_end: O
 
 fn create_d3d_context(hwnd: HWND, width: u32, height: u32) -> Result<D3DContext, String> {
     unsafe {
-        let (adapter, adapter_name) =
-            pick_best_adapter().ok_or_else(|| "No DXGI GPU adapter found.".to_string())?;
+        let adapter_opt = pick_best_adapter();
+        let mut adapter_name = adapter_opt
+            .as_ref()
+            .map(|(_, n)| n.clone())
+            .unwrap_or_else(|| "Microsoft Basic Render Driver".to_string());
 
         let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
         let mut device: Option<ID3D11Device> = None;
         let mut context: Option<ID3D11DeviceContext> = None;
         let mut chosen_level = D3D_FEATURE_LEVEL::default();
 
-        let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
-        D3D11CreateDevice(
-            &adapter,
-            D3D_DRIVER_TYPE_UNKNOWN,
-            None,
-            flags,
-            Some(&levels),
-            D3D11_SDK_VERSION,
-            Some(&mut device),
-            Some(&mut chosen_level),
-            Some(&mut context),
-        )
-        .map_err(|e| format!("D3D11CreateDevice failed: {e}"))?;
+        // Attempt 1: Hardware adapter with BGRA + VIDEO_SUPPORT (required for D3D11VA HW decode).
+        let mut d3d_ok = false;
+        let mut last_err = String::new();
+        if let Some((ref adapter, _)) = adapter_opt {
+            let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+            match D3D11CreateDevice(
+                adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                None,
+                flags,
+                Some(&levels),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                Some(&mut chosen_level),
+                Some(&mut context),
+            ) {
+                Ok(()) => d3d_ok = true,
+                Err(e) => {
+                    last_err = format!("E_D3D_CREATE_FAILED (hr=0x{:08X}): {e}", e.code().0 as u32);
+                }
+            }
 
-        let device = device.ok_or_else(|| "D3D11CreateDevice returned null device.".to_string())?;
+            // Attempt 2: Hardware adapter with BGRA_SUPPORT only (older/VM drivers without
+            // D3D11_CREATE_DEVICE_VIDEO_SUPPORT). FFmpeg cleanly falls back to software decode.
+            if !d3d_ok {
+                device = None;
+                context = None;
+                match D3D11CreateDevice(
+                    adapter,
+                    D3D_DRIVER_TYPE_UNKNOWN,
+                    None,
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    Some(&levels),
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    Some(&mut chosen_level),
+                    Some(&mut context),
+                ) {
+                    Ok(()) => {
+                        d3d_ok = true;
+                        adapter_name.push_str(" (no-video-flag)");
+                    }
+                    Err(e) => {
+                        last_err =
+                            format!("E_D3D_CREATE_FAILED (hr=0x{:08X}): {e}", e.code().0 as u32);
+                    }
+                }
+            }
+        } else {
+            last_err = "E_NO_ADAPTER: No DXGI GPU adapter found.".to_string();
+        }
+
+        // Attempt 3: WARP software adapter fallback (basic display / VM / headless compatibility).
+        if !d3d_ok {
+            device = None;
+            context = None;
+            match D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                None,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&levels),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                Some(&mut chosen_level),
+                Some(&mut context),
+            ) {
+                Ok(()) => {
+                    adapter_name = "Microsoft Basic Render Driver (WARP)".to_string();
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "{last_err}; WARP fallback failed (hr=0x{:08X}): {e}",
+                        e.code().0 as u32
+                    ));
+                }
+            }
+        }
+
+        let device = device.ok_or_else(|| "E_D3D_NULL: D3D11CreateDevice returned null device.".to_string())?;
         let context =
-            context.ok_or_else(|| "D3D11CreateDevice returned null context.".to_string())?;
+            context.ok_or_else(|| "E_D3D_NULL: D3D11CreateDevice returned null context.".to_string())?;
 
         if let Ok(mt) = device.cast::<ID3D11Multithread>() {
             let _ = mt.SetMultithreadProtected(true);
         }
 
         let factory: IDXGIFactory1 = CreateDXGIFactory1()
-            .map_err(|e| format!("CreateDXGIFactory1 failed: {e}"))?;
+            .map_err(|e| format!("E_DXGI_FACTORY (hr=0x{:08X}): {e}", e.code().0 as u32))?;
         let factory2: windows::Win32::Graphics::Dxgi::IDXGIFactory2 = factory
             .cast()
-            .map_err(|e| format!("IDXGIFactory2 cast failed: {e}"))?;
+            .map_err(|e| format!("E_DXGI_FACTORY2 (hr=0x{:08X}): {e}", e.code().0 as u32))?;
 
-        let desc = DXGI_SWAP_CHAIN_DESC1 {
+        let flip_desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: width.max(1),
             Height: height.max(1),
             Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -261,9 +330,40 @@ fn create_d3d_context(hwnd: HWND, width: u32, height: u32) -> Result<D3DContext,
             Flags: 0,
         };
 
-        let swapchain: IDXGISwapChain1 = factory2
-            .CreateSwapChainForHwnd(&device, hwnd, &desc, None, None)
-            .map_err(|e| format!("CreateSwapChainForHwnd failed: {e}"))?;
+        let swapchain: IDXGISwapChain1 =
+            match factory2.CreateSwapChainForHwnd(&device, hwnd, &flip_desc, None, None) {
+                Ok(sc) => sc,
+                Err(flip_err) => {
+                    // Fallback for older/virtualized/RDP adapters that reject FLIP_DISCARD.
+                    let legacy_desc = DXGI_SWAP_CHAIN_DESC1 {
+                        Width: width.max(1),
+                        Height: height.max(1),
+                        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        Stereo: false.into(),
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                        BufferCount: 1,
+                        Scaling: DXGI_SCALING_NONE,
+                        SwapEffect: DXGI_SWAP_EFFECT_DISCARD,
+                        AlphaMode: windows::Win32::Graphics::Dxgi::Common::DXGI_ALPHA_MODE_IGNORE,
+                        Flags: 0,
+                    };
+                    let sc = factory2
+                        .CreateSwapChainForHwnd(&device, hwnd, &legacy_desc, None, None)
+                        .map_err(|e| {
+                            format!(
+                                "E_SWAPCHAIN_FAILED (flip hr=0x{:08X}, legacy hr=0x{:08X}): {e}",
+                                flip_err.code().0 as u32,
+                                e.code().0 as u32
+                            )
+                        })?;
+                    adapter_name.push_str(" [blt-discard]");
+                    sc
+                }
+            };
 
         let back: ID3D11Texture2D = swapchain
             .GetBuffer(0)
@@ -1207,6 +1307,9 @@ impl RendererHandle {
                         *total_frames += 1;
                         if count_in_fps {
                             *fps_window_frames += 1;
+                        }
+                        if last_present_hr.is_none() {
+                            *last_present_hr = Some("0x00000000".to_string());
                         }
                         *last_present_instant = Some(Instant::now());
                         true
