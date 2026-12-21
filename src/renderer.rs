@@ -71,12 +71,24 @@ struct ShaderParams {
 
 pub use driftframe_core::types::PlaybackMetrics;
 
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct LoadResult {
+    pub hw_accel: bool,
+    pub decoder_name: String,
+    pub width: i32,
+    pub height: i32,
+    pub fps: f64,
+    pub duration_sec: f64,
+}
+
 pub enum RenderCmd {
     Load {
         path: String,
         trim_start: f64,
         trim_end: Option<f64>,
         fit_mode: FitMode,
+        reply: Option<mpsc::SyncSender<Result<LoadResult, String>>>,
     },
     SetFitMode(FitMode),
     SetTrim {
@@ -1410,121 +1422,138 @@ impl RendererHandle {
                             trim_start: ts,
                             trim_end: te,
                             fit_mode: fm,
+                            reply,
                         } => {
-                            stop_prebuffer(
-                                &staged_cancel,
-                                &prebuffer_gen,
-                                &mut prebuffer_join,
-                                &staged,
-                            );
-                            primary = None;
-                            current_slot = None;
-                            frozen_still = None;
-                            unloaded = false;
-                            last_unload_reason = None;
-                            prebuffer_started = false;
-                            awaiting_first_frame_after_resume = false;
-                            *pending_resume_t0_bg.lock() = None;
+                            let new_ts = ts.max(0.0);
+                            let new_te = te.filter(|&e| e > new_ts + 0.1);
 
-                            cur_path = Some(path.clone());
-                            trim_start = ts.max(0.0);
-                            trim_end = te.filter(|&e| e > trim_start + 0.1);
-                            fit_mode = fm;
-                            total_frames = 0;
-                            decode_calls = 0;
-                            present_calls = 0;
-                            renderer_ticks = 0;
-                            dropped_frames = 0;
-                            failed_presents = 0;
-                            missed_presents = 0;
-                            steady_overruns = 0;
-                            decode_sum_ms = 0.0;
-                            decode_max_ms = 0.0;
-                            lock_wait_sum_ms = 0.0;
-                            lock_wait_max_ms = 0.0;
-                            present_sum_ms = 0.0;
-                            present_count_timed = 0;
-                            present_max_ms = 0.0;
-                            loop_boundary_sum_ms = 0.0;
-                            loop_boundary_max_ms = 0.0;
-                            last_present_hr = None;
-                            loop_count = 0;
-                            last_loop_gap_ms = 0.0;
-                            worst_loop_gap_ms = 0.0;
-                            fps_window_frames = 0;
-                            fps_window_start = Instant::now();
-                            current_presented_fps = 0.0;
-                            last_present_instant = None;
-                            last_error = None;
-
+                            // Open and decode frame 0 into a temporary slot FIRST so if applying
+                            // the new video fails, the previous wallpaper stays alive and intact.
                             match open_decoder(&d3d, &path) {
                                 Ok(dec) => {
-                                    unsafe {
-                                        source_w = lw_ff_width(dec.ptr);
-                                        source_h = lw_ff_height(dec.ptr);
-                                        source_fps = lw_ff_fps(dec.ptr).max(1.0);
-                                        duration_sec = lw_ff_duration(dec.ptr);
-                                        hw_accel = lw_ff_is_hw(dec.ptr) != 0;
+                                    let (nw, nh, nfps, ndur, nhw, ndn) = unsafe {
+                                        let w = lw_ff_width(dec.ptr);
+                                        let h = lw_ff_height(dec.ptr);
+                                        let f = lw_ff_fps(dec.ptr).max(1.0);
+                                        let d = lw_ff_duration(dec.ptr);
+                                        let hw = lw_ff_is_hw(dec.ptr) != 0;
                                         let dn = lw_ff_decoder_name(dec.ptr);
-                                        decoder_name = if dn.is_null() {
+                                        let name = if dn.is_null() {
                                             String::new()
                                         } else {
                                             CStr::from_ptr(dn).to_string_lossy().to_string()
                                         };
-                                        if trim_start > 0.05 {
-                                            let _ = lw_ff_seek(dec.ptr, trim_start);
+                                        if new_ts > 0.05 {
+                                            let _ = lw_ff_seek(dec.ptr, new_ts);
                                         }
-                                    }
-                                    primary = Some(dec);
-                                    if let Some(ref pdec) = primary {
-                                        decode_calls += 1;
-                                        let dt0 = Instant::now();
-                                        let rr = read_one_slot(&d3d, pdec, &mut current_slot);
-                                        let d_ms = dt0.elapsed().as_secs_f64() * 1000.0;
-                                        decode_sum_ms += d_ms;
-                                        if d_ms > decode_max_ms {
-                                            decode_max_ms = d_ms;
-                                        }
-                                        if rr.is_ok() {
-                                            if let Some(ref s) = current_slot {
-                                                loop_origin_pts = s.pts_sec;
-                                                cur_pos_sec = s.pts_sec;
-                                                loop_origin_instant = Instant::now();
-                                                let (outcome, lw_ms, p_ms) =
-                                                    draw_and_present(&d3d, s, fit_mode);
-                                                let _ = record_present(
-                                                    outcome,
-                                                    lw_ms,
-                                                    p_ms,
-                                                    &mut present_calls,
-                                                    &mut total_frames,
-                                                    &mut fps_window_frames,
-                                                    &mut failed_presents,
-                                                    &mut missed_presents,
-                                                    &mut lock_wait_sum_ms,
-                                                    &mut lock_wait_max_ms,
-                                                    &mut present_sum_ms,
-                                                    &mut present_count_timed,
-                                                    &mut present_max_ms,
-                                                    &mut last_present_hr,
-                                                    &mut last_present_instant,
-                                                    true,
-                                                );
-                                            }
-                                        } else {
-                                            last_error = Some(
-                                                "Failed to decode first frame of selected video."
-                                                    .to_string(),
+                                        (w, h, f, d, hw, name)
+                                    };
+                                    let mut temp_slot: Option<GpuFrameSlot> = None;
+                                    let dt0 = Instant::now();
+                                    let rr = read_one_slot(&d3d, &dec, &mut temp_slot);
+                                    let d_ms = dt0.elapsed().as_secs_f64() * 1000.0;
+                                    if rr.is_ok() && temp_slot.is_some() {
+                                        stop_prebuffer(
+                                            &staged_cancel,
+                                            &prebuffer_gen,
+                                            &mut prebuffer_join,
+                                            &staged,
+                                        );
+                                        primary = Some(dec);
+                                        current_slot = temp_slot;
+                                        frozen_still = None;
+                                        unloaded = false;
+                                        last_unload_reason = None;
+                                        prebuffer_started = false;
+                                        awaiting_first_frame_after_resume = false;
+                                        *pending_resume_t0_bg.lock() = None;
+
+                                        cur_path = Some(path.clone());
+                                        trim_start = new_ts;
+                                        trim_end = new_te;
+                                        fit_mode = fm;
+                                        source_w = nw;
+                                        source_h = nh;
+                                        source_fps = nfps;
+                                        duration_sec = ndur;
+                                        hw_accel = nhw;
+                                        decoder_name = ndn.clone();
+                                        total_frames = 0;
+                                        decode_calls = 1;
+                                        present_calls = 0;
+                                        renderer_ticks = 0;
+                                        dropped_frames = 0;
+                                        failed_presents = 0;
+                                        missed_presents = 0;
+                                        steady_overruns = 0;
+                                        decode_sum_ms = d_ms;
+                                        decode_max_ms = d_ms;
+                                        lock_wait_sum_ms = 0.0;
+                                        lock_wait_max_ms = 0.0;
+                                        present_sum_ms = 0.0;
+                                        present_count_timed = 0;
+                                        present_max_ms = 0.0;
+                                        loop_boundary_sum_ms = 0.0;
+                                        loop_boundary_max_ms = 0.0;
+                                        last_present_hr = None;
+                                        loop_count = 0;
+                                        last_loop_gap_ms = 0.0;
+                                        worst_loop_gap_ms = 0.0;
+                                        fps_window_frames = 0;
+                                        fps_window_start = Instant::now();
+                                        current_presented_fps = 0.0;
+                                        last_present_instant = None;
+                                        last_error = None;
+
+                                        if let Some(ref s) = current_slot {
+                                            loop_origin_pts = s.pts_sec;
+                                            cur_pos_sec = s.pts_sec;
+                                            loop_origin_instant = Instant::now();
+                                            let (outcome, lw_ms, p_ms) =
+                                                draw_and_present(&d3d, s, fit_mode);
+                                            let _ = record_present(
+                                                outcome,
+                                                lw_ms,
+                                                p_ms,
+                                                &mut present_calls,
+                                                &mut total_frames,
+                                                &mut fps_window_frames,
+                                                &mut failed_presents,
+                                                &mut missed_presents,
+                                                &mut lock_wait_sum_ms,
+                                                &mut lock_wait_max_ms,
+                                                &mut present_sum_ms,
+                                                &mut present_count_timed,
+                                                &mut present_max_ms,
+                                                &mut last_present_hr,
+                                                &mut last_present_instant,
+                                                true,
                                             );
-                                            primary = None;
+                                        }
+                                        if let Some(tx) = reply {
+                                            let _ = tx.send(Ok(LoadResult {
+                                                hw_accel: nhw,
+                                                decoder_name: ndn,
+                                                width: nw,
+                                                height: nh,
+                                                fps: nfps,
+                                                duration_sec: ndur,
+                                            }));
+                                        }
+                                    } else {
+                                        let err = "Failed to decode first frame of selected video (previous wallpaper kept).".to_string();
+                                        last_error = Some(err.clone());
+                                        drop(dec);
+                                        if let Some(tx) = reply {
+                                            let _ = tx.send(Err(err));
                                         }
                                     }
-                                    // Defer loop prebuffer until PREBUFFER_LEAD_SEC before loop end
-                                    // so only ONE 4K60 D3D11VA decoder resides in RAM/VRAM during steady play.
-                                    prebuffer_started = false;
                                 }
                                 Err(e) => {
-                                    last_error = Some(e);
+                                    last_error = Some(e.clone());
+                                    if let Some(tx) = reply {
+                                        let _ = tx.send(Err(e));
+                                    }
                                 }
                             }
                         }
@@ -2118,6 +2147,28 @@ impl RendererHandle {
             }
         }
         self.queue.push(cmd);
+    }
+
+    pub fn load_sync(
+        &self,
+        path: String,
+        trim_start: f64,
+        trim_end: Option<f64>,
+        fit_mode: FitMode,
+        timeout: Duration,
+    ) -> Result<LoadResult, String> {
+        let (tx, rx) = mpsc::sync_channel::<Result<LoadResult, String>>(1);
+        self.queue.push(RenderCmd::Load {
+            path,
+            trim_start,
+            trim_end,
+            fit_mode,
+            reply: Some(tx),
+        });
+        match rx.recv_timeout(timeout) {
+            Ok(res) => res,
+            Err(_) => Err("Timed out waiting for playback engine to start the video.".to_string()),
+        }
     }
 
     pub fn metrics(&self) -> PlaybackMetrics {

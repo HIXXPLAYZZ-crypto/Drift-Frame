@@ -164,6 +164,8 @@ enum HitTarget {
     ApplyWallpaper,
     ConvertCopy,
     CancelConvert,
+    RetryAttach,
+    CopyDiagnostics,
     RecentRowBtn(usize),
     ClearHistory,
     TogglePauseApp,
@@ -222,6 +224,56 @@ fn pt_in_rect(r: &RECT, x: i32, y: i32) -> bool {
     x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
 }
 
+extern "system" {
+    fn SetDllDirectoryW(lpPathName: *const u16) -> i32;
+    fn OpenClipboard(hWndNewOwner: *mut std::ffi::c_void) -> i32;
+    fn EmptyClipboard() -> i32;
+    fn SetClipboardData(uFormat: u32, hMem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    fn CloseClipboard() -> i32;
+    fn GlobalAlloc(uFlags: u32, dwBytes: usize) -> *mut std::ffi::c_void;
+    fn GlobalLock(hMem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    fn GlobalUnlock(hMem: *mut std::ffi::c_void) -> i32;
+}
+
+/// Ensures Windows loads companion FFmpeg DLLs strictly from the install directory,
+/// never from a stale PATH entry or another application's folder.
+fn lock_dll_search_to_install_dir() {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let wdir = wide_null(&dir.to_string_lossy());
+            unsafe {
+                let _ = SetDllDirectoryW(wdir.as_ptr());
+            }
+        }
+    }
+}
+
+fn copy_text_to_clipboard(owner: HWND, text: &str) -> bool {
+    const CF_UNICODETEXT: u32 = 13;
+    const GMEM_MOVEABLE: u32 = 0x0002;
+    let wide = wide_null(text);
+    let byte_len = wide.len() * std::mem::size_of::<u16>();
+    unsafe {
+        if OpenClipboard(owner.0 as *mut _) == 0 {
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+        if hmem.is_null() {
+            let _ = CloseClipboard();
+            return false;
+        }
+        let dst = GlobalLock(hmem);
+        if !dst.is_null() {
+            std::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, dst as *mut u8, byte_len);
+            let _ = GlobalUnlock(hmem);
+        }
+        let ok = !SetClipboardData(CF_UNICODETEXT, hmem).is_null();
+        let _ = CloseClipboard();
+        ok
+    }
+}
+
 struct SharedState {
     config: AppConfig,
     applied_probe: Option<ProbeInfo>,
@@ -241,6 +293,9 @@ struct SharedState {
     fg_recheck_attempt: u8,
     fg_recheck_active: bool,
     fg_transitions: VecDeque<ForegroundTransition>,
+    sw_fallback_used: bool,
+    last_apply_error: Option<String>,
+    diag_copied_until: Option<Instant>,
 }
 
 struct AppCore {
@@ -414,6 +469,21 @@ impl AppCore {
         persist_as_source: bool,
         reset_manual_pause: bool,
     ) -> Result<(), String> {
+        // 1. Verify desktop attachment before claiming anything was applied.
+        let (attached, attach_err_opt) = {
+            let st = self.state.lock();
+            (st.attach_info.is_some(), st.attach_error.clone())
+        };
+        if !attached {
+            let err = attach_err_opt
+                .unwrap_or_else(|| "Starting wallpaper engine — try Apply again in a moment.".to_string());
+            let mut st = self.state.lock();
+            st.last_apply_error = Some(err.clone());
+            st.status_message = err.clone();
+            return Err(err);
+        }
+
+        // 2. Probe media contents first (never mutates previous applied wallpaper on failure).
         let info = probe_video_file(&path);
         if !info.ok {
             let err = info
@@ -421,8 +491,11 @@ impl AppCore {
                 .clone()
                 .unwrap_or_else(|| "Unsupported or corrupt video file.".to_string());
             let mut st = self.state.lock();
+            st.last_apply_error = Some(err.clone());
             st.status_message = err.clone();
-            st.missing_file = !Path::new(&path).is_file();
+            if persist_as_source && st.config.video_path.as_deref() == Some(path.as_str()) {
+                st.missing_file = !Path::new(&path).is_file();
+            }
             return Err(err);
         }
 
@@ -431,6 +504,37 @@ impl AppCore {
                 && e > trim_start + 0.1
                 && (info.duration_sec <= 0.1 || e <= info.duration_sec + 0.05)
         });
+
+        // 3. Synchronously ask the renderer to open the decoder and decode frame 0.
+        //    If this fails, the renderer keeps the previous wallpaper untouched.
+        let load_res = {
+            let r_guard = self.renderer.lock();
+            let Some(ref r) = *r_guard else {
+                let err = "GPU playback engine is not ready — click Retry to reconnect.".to_string();
+                let mut st = self.state.lock();
+                st.last_apply_error = Some(err.clone());
+                st.status_message = err.clone();
+                return Err(err);
+            };
+            r.load_sync(
+                info.path.clone(),
+                trim_start.max(0.0),
+                effective_end,
+                fit_mode,
+                std::time::Duration::from_secs(6),
+            )
+        };
+
+        let started = match load_res {
+            Ok(ok) => ok,
+            Err(err) => {
+                let mut st = self.state.lock();
+                st.last_apply_error = Some(err.clone());
+                st.status_message = format!("Apply failed — previous wallpaper kept ({err})");
+                return Err(err);
+            }
+        };
+
         let thumb = generate_thumbnail(&info.path, trim_start.max(0.25));
 
         {
@@ -459,21 +563,175 @@ impl AppCore {
             st.applied_probe = Some(info.clone());
             st.applied_thumb = thumb;
             st.pending = None;
-            st.status_message = format!("Applied {}", file_name_of(&info.path));
+            st.last_apply_error = None;
+            st.sw_fallback_used = !started.hw_accel;
+            st.status_message = if !started.hw_accel {
+                format!(
+                    "Applied {} (software decode fallback)",
+                    file_name_of(&info.path)
+                )
+            } else {
+                format!("Applied {}", file_name_of(&info.path))
+            };
             let _ = save_config(&st.config);
         }
 
-        if let Some(ref r) = *self.renderer.lock() {
-            r.send(RenderCmd::Load {
-                path: info.path,
-                trim_start: trim_start.max(0.0),
-                trim_end: effective_end,
-                fit_mode,
-            });
-        }
         // Respect foreground/lock/manual pause immediately after loading!
         self.apply_pause_state();
         Ok(())
+    }
+
+    fn retry_attach_and_restore(&self) -> Result<(), String> {
+        let wp = HWND(*self.wp_hwnd.lock() as *mut _);
+        let pref = self.state.lock().config.monitor.clone();
+        match attach_wallpaper_window(wp, pref.as_deref()) {
+            Ok(info) => {
+                let mut r_guard = self.renderer.lock();
+                if r_guard.is_none() {
+                    match RendererHandle::spawn(wp, info.width as u32, info.height as u32) {
+                        Ok(r) => *r_guard = Some(r),
+                        Err(e) => {
+                            let mut st = self.state.lock();
+                            st.attach_info = Some(info);
+                            st.attach_error = Some(format!("GPU renderer failed: {e}"));
+                            st.last_apply_error = st.attach_error.clone();
+                            return Err(e);
+                        }
+                    }
+                } else if let Some(ref r) = *r_guard {
+                    r.send(RenderCmd::Resize {
+                        width: info.width as u32,
+                        height: info.height as u32,
+                    });
+                }
+                drop(r_guard);
+                {
+                    let mut st = self.state.lock();
+                    st.attach_info = Some(info);
+                    st.attach_error = None;
+                    st.last_apply_error = None;
+                    st.recovery_attempts = 0;
+                    st.status_message = "Desktop attached — restoring wallpaper…".to_string();
+                }
+                self.restore_saved_wallpaper();
+                self.refresh_foreground_state();
+                Ok(())
+            }
+            Err(e) => {
+                let mut st = self.state.lock();
+                st.attach_info = None;
+                st.attach_error = Some(e.clone());
+                st.last_apply_error = Some(e.clone());
+                st.status_message = format!("Desktop attach failed: {e}");
+                Err(e)
+            }
+        }
+    }
+
+    fn build_sanitized_diagnostics(&self) -> String {
+        let st = self.state.lock();
+        let pb = self
+            .renderer
+            .lock()
+            .as_ref()
+            .map(|r| r.metrics())
+            .unwrap_or_default();
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+        let required_files = [
+            "LiveWallpaper.exe",
+            "ffmpeg.exe",
+            "avcodec-62.dll",
+            "avformat-62.dll",
+            "avutil-60.dll",
+            "swscale-9.dll",
+            "swresample-6.dll",
+            "avfilter-11.dll",
+            "avdevice-62.dll",
+        ];
+        let mut dll_status = String::new();
+        for f in required_files {
+            let present = exe_dir
+                .as_ref()
+                .map(|d| d.join(f).is_file())
+                .unwrap_or(false);
+            dll_status.push_str(&format!("  {f}: {}\n", if present { "ok" } else { "MISSING" }));
+        }
+        let attach_mode = st
+            .attach_info
+            .as_ref()
+            .map(|i| i.mode.as_str())
+            .unwrap_or("detached");
+        let attached = st.attach_info.is_some();
+        let attach_err = st.attach_error.as_deref().unwrap_or("none");
+        let apply_err = st.last_apply_error.as_deref().unwrap_or("none");
+        let pause_reason = pb.pause_reason.as_deref().unwrap_or("none");
+        let unload_reason = pb.last_unload_reason.as_deref().unwrap_or("none");
+        let fg_lbl = match &st.fg_state {
+            ForegroundState::Desktop => "desktop".to_string(),
+            ForegroundState::DriftframeUi => "driftframe_ui".to_string(),
+            ForegroundState::AppInFront(c) => format!("app_in_front:{c}"),
+        };
+        let os_arch = std::env::consts::ARCH;
+        // Strictly excludes API tokens, usernames, and personal file paths.
+        format!(
+            "Driftframe Diagnostics (sanitized — no tokens or file paths)\n\
+app_version: 0.1.0\n\
+arch: {os_arch}\n\
+ffmpeg_version: {}\n\
+attached: {attached}\n\
+attach_mode: {attach_mode}\n\
+attach_error: {attach_err}\n\
+last_apply_error: {apply_err}\n\
+has_video_configured: {}\n\
+missing_file: {}\n\
+foreground_state: {fg_lbl}\n\
+manual_paused: {}\n\
+pause_when_app_in_front: {}\n\
+pause_on_lock_or_sleep: {}\n\
+fit_mode: {}\n\
+decoder: {}\n\
+hw_accel: {}\n\
+sw_fallback_used: {}\n\
+gpu_adapter: {}\n\
+source: {}x{} @ {:.2} fps\n\
+presented_fps: {:.2}\n\
+total_frames: {}\n\
+dropped_frames: {}\n\
+failed_presents: {}\n\
+missed_presents: {}\n\
+steady_overruns: {}\n\
+paused: {} (reason: {pause_reason})\n\
+unloaded: {} (reason: {unload_reason})\n\
+last_present_hr: {}\n\
+private_commit_mb: {:.2}\n\
+bundled_runtime_files:\n{dll_status}",
+            probe::ffmpeg_version(),
+            st.config.video_path.is_some(),
+            st.missing_file,
+            st.manual_paused,
+            st.config.pause_when_app_in_front,
+            st.config.pause_on_lock_or_sleep,
+            st.config.fit_mode.display_label(),
+            if pb.decoder_name.is_empty() { "none" } else { &pb.decoder_name },
+            pb.hw_accel,
+            st.sw_fallback_used,
+            if pb.gpu_adapter.is_empty() { "unknown" } else { &pb.gpu_adapter },
+            pb.source_width,
+            pb.source_height,
+            pb.source_fps,
+            pb.presented_fps,
+            pb.total_frames,
+            pb.dropped_frames,
+            pb.failed_presents,
+            pb.missed_presents,
+            pb.steady_overruns,
+            pb.paused,
+            pb.unloaded,
+            pb.last_present_hr.as_deref().unwrap_or("none"),
+            process_private_memory_mb(),
+        )
     }
 
     fn select_pending_preview(&self, path: String) -> Result<PendingPreview, String> {
@@ -510,7 +768,8 @@ impl AppCore {
         );
         let _ = save_config(&st.config);
         st.pending = Some(prev.clone());
-        st.status_message = "Previewing selection — not applied to desktop yet.".to_string();
+        st.last_apply_error = None;
+        st.status_message = "Preview ready — click Apply wallpaper to set it on your desktop.".to_string();
         Ok(prev)
     }
 
@@ -581,19 +840,45 @@ impl AppCore {
     }
 
     fn runtime_status_text(&self) -> String {
-        let st = self.state.lock();
-        if st.missing_file {
-            return "Missing file — locate video to restore".to_string();
+        let (attached, attach_err, apply_err, missing, has_video, sw_fb, has_pending) = {
+            let st = self.state.lock();
+            (
+                st.attach_info.is_some(),
+                st.attach_error.clone(),
+                st.last_apply_error.clone(),
+                st.missing_file,
+                st.config.video_path.is_some(),
+                st.sw_fallback_used,
+                st.pending.is_some(),
+            )
+        };
+        if !attached {
+            return if let Some(e) = attach_err {
+                format!("Desktop attach failed — {e}")
+            } else {
+                "Starting wallpaper engine…".to_string()
+            };
         }
-        if st.config.video_path.is_none() {
-            return "No wallpaper applied".to_string();
+        if let Some(err) = apply_err {
+            return format!("Apply failed — {err}");
         }
-        drop(st);
+        if missing {
+            return "Missing file — click Locate to restore".to_string();
+        }
+        if !has_video {
+            return if has_pending {
+                "Preview ready — click Apply wallpaper".to_string()
+            } else {
+                "No wallpaper applied".to_string()
+            };
+        }
         let (paused, reason) = self.compute_effective_pause();
         if paused {
             match reason.as_deref() {
                 Some("manual") => "Paused — manual".to_string(),
-                Some("driftframe_in_front") => "Paused — Driftframe in front".to_string(),
+                Some("driftframe_in_front") => {
+                    "Applied — minimize or close this window to view wallpaper".to_string()
+                }
                 Some("session_locked_or_asleep") => "Paused — session locked or asleep".to_string(),
                 Some(r) if r.starts_with("app_in_front:") => {
                     let cls = r.strip_prefix("app_in_front:").unwrap_or("app");
@@ -609,7 +894,11 @@ impl AppCore {
                 .map(|r| r.metrics())
                 .unwrap_or_default();
             if m.active {
-                "Playing on desktop".to_string()
+                if sw_fb || !m.hw_accel {
+                    "Playing on desktop (software decode fallback)".to_string()
+                } else {
+                    "Playing on desktop".to_string()
+                }
             } else {
                 "Ready".to_string()
             }
@@ -1382,6 +1671,7 @@ unsafe fn paint_now_playing(
 
     // Filename & resolution/fps metadata
     let my = pv_r.bottom + ui.s(14);
+    let mut slider_y = my + ui.s(54);
     draw_text_in(
         dc,
         &file_name,
@@ -1413,9 +1703,52 @@ unsafe fn paint_now_playing(
         DT_LEFT.0 | DT_VCENTER.0 | DT_END_ELLIPSIS.0,
     );
 
+    // Optional desktop-attachment failure banner with Retry button (only when attach actually failed)
+    let attach_err_opt = {
+        let st = ui.core.state.lock();
+        if st.attach_info.is_none() {
+            st.attach_error.clone()
+        } else {
+            None
+        }
+    };
+    if let Some(aerr) = attach_err_opt {
+        let ar = RECT {
+            left: pad,
+            top: slider_y,
+            right: w - pad,
+            bottom: slider_y + ui.s(28),
+        };
+        fill_round_rect(dc, ar, ui.s(6), C_CARD, Some(C_ERR_TEXT));
+        draw_text_in(
+            dc,
+            &format!("Desktop attach failed: {aerr}"),
+            RECT {
+                left: ar.left + ui.s(10),
+                top: ar.top,
+                right: ar.right - ui.s(82),
+                bottom: ar.bottom,
+            },
+            ui.font_small,
+            C_ERR_TEXT,
+            DT_LEFT.0 | DT_VCENTER.0 | DT_END_ELLIPSIS.0,
+        );
+        let retry_r = RECT {
+            left: ar.right - ui.s(74),
+            top: ar.top + ui.s(3),
+            right: ar.right - ui.s(4),
+            bottom: ar.bottom - ui.s(3),
+        };
+        draw_button(dc, retry_r, "Retry", ui.font_small, false, ui.s(4));
+        ui.hits.push(HitRegion {
+            rect: retry_r,
+            target: HitTarget::RetryAttach,
+        });
+        slider_y += ui.s(38);
+    }
+
     // Optional conversion row if recommended or running
     let conv = ui.core.converter.snapshot();
-    let mut slider_y = my + ui.s(54);
     if needs_conv || conv.running {
         let cr = RECT {
             left: pad,
@@ -2011,32 +2344,51 @@ unsafe fn paint_settings(dc: HDC, ui: &mut UiState, w: i32, h: i32, pad: i32, to
     // Footer
     let div_y = h - ui.s(56);
     draw_hline(dc, pad, w - pad, div_y, C_DIVIDER);
+    let diag_copied = ui
+        .core
+        .state
+        .lock()
+        .diag_copied_until
+        .map(|t| Instant::now() < t)
+        .unwrap_or(false);
     draw_text_in(
         dc,
-        "Settings saved automatically",
+        if diag_copied {
+            "Diagnostics copied (no tokens or paths)"
+        } else {
+            "Settings saved automatically"
+        },
         RECT {
             left: pad,
             top: div_y + ui.s(12),
-            right: w / 2,
+            right: w - pad - ui.s(138),
             bottom: h - ui.s(12),
         },
         ui.font_small,
         C_MUTED,
-        DT_LEFT.0 | DT_VCENTER.0,
+        DT_LEFT.0 | DT_VCENTER.0 | DT_END_ELLIPSIS.0,
     );
-    draw_text_in(
+    let diag_w = ui.s(126);
+    let diag_h = ui.s(28);
+    let diag_r = RECT {
+        left: w - pad - diag_w,
+        top: div_y + (ui.s(56) - diag_h) / 2,
+        right: w - pad,
+        bottom: div_y + (ui.s(56) - diag_h) / 2 + diag_h,
+    };
+    draw_button(
         dc,
-        &format!("API: {api_bind}"),
-        RECT {
-            left: w / 2,
-            top: div_y + ui.s(12),
-            right: w - pad,
-            bottom: h - ui.s(12),
-        },
+        diag_r,
+        if diag_copied { "Copied" } else { "Copy diagnostics" },
         ui.font_small,
-        C_MUTED,
-        0x00000002 | DT_VCENTER.0, // DT_RIGHT | DT_VCENTER
+        false,
+        ui.s(6),
     );
+    ui.hits.push(HitRegion {
+        rect: diag_r,
+        target: HitTarget::CopyDiagnostics,
+    });
+    let _ = api_bind;
 }
 
 fn open_file_dialog(owner: HWND) -> Option<String> {
@@ -2276,6 +2628,16 @@ fn handle_click(hwnd: HWND, ui: &mut UiState, target: HitTarget) {
                 let mut st = ui.core.state.lock();
                 st.config.start_with_windows = next;
                 let _ = save_config(&st.config);
+            }
+        }
+        HitTarget::RetryAttach => {
+            let _ = ui.core.retry_attach_and_restore();
+        }
+        HitTarget::CopyDiagnostics => {
+            let text = ui.core.build_sanitized_diagnostics();
+            if copy_text_to_clipboard(hwnd, &text) {
+                ui.core.state.lock().diag_copied_until =
+                    Some(Instant::now() + std::time::Duration::from_secs(3));
             }
         }
         HitTarget::ToggleFitFill => {
@@ -2815,6 +3177,7 @@ fn run_cli_prove_desktop() -> i32 {
 }
 
 fn main() {
+    lock_dll_search_to_install_dir();
     let args: Vec<String> = std::env::args().collect();
     let mut quiet = false;
     let mut cli_video: Option<String> = None;
@@ -2922,6 +3285,9 @@ fn main() {
                 fg_recheck_attempt: 0,
                 fg_recheck_active: false,
                 fg_transitions: VecDeque::new(),
+                sw_fallback_used: false,
+                last_apply_error: None,
+                diag_copied_until: None,
             }),
             renderer: Mutex::new(None),
             converter: Arc::new(ConverterHandle::new()),

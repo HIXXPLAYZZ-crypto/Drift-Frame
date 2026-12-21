@@ -255,9 +255,12 @@ pub fn locate_ffmpeg_exe() -> Option<PathBuf> {
             }
         }
     }
-    let dev = Path::new("third_party/ffmpeg/bin/ffmpeg.exe");
-    if dev.is_file() {
-        return Some(dev.to_path_buf());
+    #[cfg(debug_assertions)]
+    {
+        let dev = Path::new("third_party/ffmpeg/bin/ffmpeg.exe");
+        if dev.is_file() {
+            return Some(dev.to_path_buf());
+        }
     }
     None
 }
