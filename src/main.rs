@@ -62,7 +62,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_OVERLAPPED, WS_POPUP, WS_SYSMENU,
 };
 
-use api::{ApiAction, ApiBackend, ApiServer, ForegroundTransition, StatusSnapshot};
+use api::{ApiAction, ApiBackend, ApiServer, StatusSnapshot};
+use driftframe_core::policy::{
+    compute_effective_pause as policy_compute_effective_pause, evaluate_unload_action,
+    ForegroundTransition, PausePolicyInputs, UnloadAction, FG_RECHECK_DELAYS_MS,
+    IDLE_UNLOAD_DELAY_MS, MAX_FG_TRANSITIONS,
+};
 use config::{
     load_config, load_or_create_api_token, save_config, AppConfig, FitMode, RecentItem,
 };
@@ -95,9 +100,7 @@ const TIMER_UI_REFRESH_ID: usize = 1;
 const TIMER_RECOVER_ID: usize = 2;
 const TIMER_MEM_RELEASE_ID: usize = 4;
 const TIMER_FG_RECHECK_ID: usize = 5;
-const MEM_RELEASE_DELAY_MS: u32 = 10_000;
-const FG_RECHECK_DELAYS_MS: [u32; 4] = [80, 120, 180, 250];
-const MAX_FG_TRANSITIONS: usize = 32;
+const MEM_RELEASE_DELAY_MS: u32 = IDLE_UNLOAD_DELAY_MS;
 const MAX_THUMB_CACHE: usize = 24;
 const WM_ARM_MEM_RELEASE: u32 = WM_APP + 26;
 const WM_CANCEL_MEM_RELEASE: u32 = WM_APP + 27;
@@ -252,24 +255,14 @@ struct AppCore {
 impl AppCore {
     fn compute_effective_pause(&self) -> (bool, Option<String>) {
         let st = self.state.lock();
-        if st.config.pause_on_lock_or_sleep && st.locked_or_sleeping {
-            return (true, Some("session_locked_or_asleep".to_string()));
-        }
-        if st.manual_paused {
-            return (true, Some("manual".to_string()));
-        }
-        if st.config.pause_when_app_in_front {
-            match &st.fg_state {
-                ForegroundState::Desktop => {}
-                ForegroundState::DriftframeUi => {
-                    return (true, Some("driftframe_in_front".to_string()));
-                }
-                ForegroundState::AppInFront(cls) => {
-                    return (true, Some(format!("app_in_front:{cls}")));
-                }
-            }
-        }
-        (false, None)
+        policy_compute_effective_pause(PausePolicyInputs {
+            pause_when_app_in_front: st.config.pause_when_app_in_front,
+            pause_on_lock_or_sleep: st.config.pause_on_lock_or_sleep,
+            manual_paused: st.manual_paused,
+            locked_or_sleeping: st.locked_or_sleeping,
+            fullscreen_in_front: false,
+            fg_state: &st.fg_state,
+        })
     }
 
     fn apply_pause_state(&self) {
@@ -285,13 +278,12 @@ impl AppCore {
         } else {
             false
         };
+        let unload_action = evaluate_unload_action(paused, reason.as_deref(), is_fullscreen);
 
         if let Some(ref r) = *self.renderer.lock() {
             r.send(RenderCmd::SetPaused(paused, reason.clone()));
-            if is_locked {
-                r.send(RenderCmd::ReleaseMemory("session_locked_or_asleep".to_string()));
-            } else if is_fullscreen {
-                r.send(RenderCmd::ReleaseMemory("fullscreen_app".to_string()));
+            if let UnloadAction::UnloadNow(ref why) = unload_action {
+                r.send(RenderCmd::ReleaseMemory(why.clone()));
             }
         }
 
@@ -300,12 +292,13 @@ impl AppCore {
                 if is_locked || matches!(reason.as_deref(), Some("manual")) {
                     let _ = PostMessageW(hwnd, WM_CANCEL_FG_RECHECK, WPARAM(0), LPARAM(0));
                 }
-                if !paused || is_locked || is_fullscreen {
-                    // Cancel any pending 10 s out-of-focus timer on desktop return or immediate unload.
-                    let _ = PostMessageW(hwnd, WM_CANCEL_MEM_RELEASE, WPARAM(0), LPARAM(0));
-                } else {
-                    // Arm single one-shot 10 s memory-release timer (must be created on UI thread).
-                    let _ = PostMessageW(hwnd, WM_ARM_MEM_RELEASE, WPARAM(0), LPARAM(0));
+                match unload_action {
+                    UnloadAction::Cancel | UnloadAction::UnloadNow(_) => {
+                        let _ = PostMessageW(hwnd, WM_CANCEL_MEM_RELEASE, WPARAM(0), LPARAM(0));
+                    }
+                    UnloadAction::ArmDelayed => {
+                        let _ = PostMessageW(hwnd, WM_ARM_MEM_RELEASE, WPARAM(0), LPARAM(0));
+                    }
                 }
             }
             let tip = if paused {
@@ -631,6 +624,10 @@ struct BackendImpl {
 impl ApiBackend for BackendImpl {
     fn status(&self) -> StatusSnapshot {
         self.core.status_snapshot()
+    }
+
+    fn probe_file(&self, path: &str) -> ProbeInfo {
+        probe_video_file(path)
     }
 
     fn execute(&self, action: ApiAction) -> Result<StatusSnapshot, (u16, String)> {

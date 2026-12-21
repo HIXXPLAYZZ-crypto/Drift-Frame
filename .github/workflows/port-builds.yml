@@ -1,0 +1,60 @@
+name: Driftframe Port Builds (No Releases)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - "feat/**"
+
+permissions:
+  contents: read
+
+jobs:
+  core-and-macos-arm64:
+    name: macOS Apple Silicon (unsigned DMG)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - name: Test shared core
+        run: cargo test --locked -p driftframe-core
+      - name: Build and package unsigned macOS .app/.dmg
+        run: |
+          chmod +x scripts/package_macos.sh
+          bash scripts/package_macos.sh
+      - name: Upload unsigned macOS DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Driftframe-macos-arm64-unsigned
+          path: dist/Driftframe-macos-arm64.dmg
+
+  core-and-linux-plasma6:
+    name: Linux x86_64 (KDE Plasma 6 plugin + controller)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Validate Plasma 6 plugin metadata JSON
+        run: python3 -m json.tool linux/plasma6-plugin/metadata.json >/dev/null
+      - name: Test shared core
+        run: cargo test --locked -p driftframe-core
+      - name: Build and package Linux Plasma 6 tarball
+        run: |
+          chmod +x scripts/package_linux.sh linux/install.sh linux/uninstall.sh
+          bash scripts/package_linux.sh
+      - name: Upload Linux tarball artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: driftframe-linux-x86_64
+          path: dist/driftframe-linux-x86_64.tar.gz
+
+  core-windows:
+    name: Windows shared core unit tests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test shared core
+        run: cargo test --locked -p driftframe-core

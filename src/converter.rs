@@ -1,5 +1,4 @@
 use parking_lot::Mutex;
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader};
 use std::os::windows::process::CommandExt;
@@ -13,32 +12,7 @@ use crate::config::cache_dir;
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ConversionStatus {
-    pub running: bool,
-    pub progress: f32, // 0.0 ..= 100.0
-    pub encoder: String,
-    pub source_path: Option<String>,
-    pub output_path: Option<String>,
-    pub error: Option<String>,
-    pub cancelled: bool,
-    pub completed: bool,
-}
-
-impl Default for ConversionStatus {
-    fn default() -> Self {
-        Self {
-            running: false,
-            progress: 0.0,
-            encoder: String::new(),
-            source_path: None,
-            output_path: None,
-            error: None,
-            cancelled: false,
-            completed: false,
-        }
-    }
-}
+pub use driftframe_core::types::ConversionStatus;
 
 pub struct ConverterHandle {
     status: Arc<Mutex<ConversionStatus>>,

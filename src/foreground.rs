@@ -23,15 +23,7 @@ pub const WM_FOREGROUND_CHANGED: u32 = WM_APP + 25;
 
 static NOTIFY_HWND: AtomicIsize = AtomicIsize::new(0);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ForegroundState {
-    /// Desktop shell surface (Progman, desktop WorkerW, SHELLDLL_DefView, FolderView).
-    Desktop,
-    /// Driftframe's own control/settings window is in front (keep wallpaper renderer idle).
-    DriftframeUi,
-    /// Any other regular app, File Explorer window, Alt+Tab switcher, etc.
-    AppInFront(String),
-}
+pub use driftframe_core::policy::ForegroundState;
 
 #[derive(Debug, Clone)]
 pub struct ForegroundClassification {
