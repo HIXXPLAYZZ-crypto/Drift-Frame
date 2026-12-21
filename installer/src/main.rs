@@ -29,8 +29,8 @@ use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
-    FillRect, InvalidateRect, RoundRect, SelectObject, SetBkMode, SetTextColor, DT_CENTER,
-    DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, HFONT, PAINTSTRUCT, PS_SOLID,
+    FillRect, InvalidateRect, LineTo, MoveToEx, RoundRect, SelectObject, SetBkMode, SetTextColor,
+    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, HFONT, PAINTSTRUCT, PS_SOLID,
     TRANSPARENT,
 };
 use windows::Win32::System::Com::{
@@ -45,7 +45,7 @@ use windows::Win32::System::Registry::{
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
-use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+use windows::Win32::UI::Shell::{IShellLinkW, SHChangeNotify, ShellLink, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
     LoadCursorW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, ShowWindow,
@@ -169,6 +169,7 @@ fn create_shortcut(lnk_path: &Path, target: &Path, work_dir: &Path, desc: &str) 
         let _ = link.SetPath(PCWSTR(wt.as_ptr()));
         let _ = link.SetWorkingDirectory(PCWSTR(wd.as_ptr()));
         let _ = link.SetDescription(PCWSTR(wdesc.as_ptr()));
+        let _ = link.SetIconLocation(PCWSTR(wt.as_ptr()), 0);
 
         let pf: IPersistFile = link
             .cast()
@@ -315,6 +316,11 @@ fn perform_install(
     on_progress(96.0, "Registering Windows Installed Apps entry…");
     let _ = register_uninstaller(&dir, total_bytes);
 
+    // Refresh Windows shell icon cache so Explorer & shortcuts pick up the Driftframe icon immediately.
+    unsafe {
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+    }
+
     on_progress(100.0, "Driftframe installed successfully.");
     Ok(app_exe)
 }
@@ -410,6 +416,21 @@ unsafe fn draw_round(dc: windows::Win32::Graphics::Gdi::HDC, r: RECT, rad: i32, 
     SelectObject(dc, op);
     let _ = DeleteObject(br);
     let _ = DeleteObject(pen);
+}
+
+unsafe fn draw_checkbox(dc: windows::Win32::Graphics::Gdi::HDC, r: RECT, checked: bool, rad: i32) {
+    draw_round(dc, r, rad, if checked { C_WHITE } else { C_BTN }, Some(C_BORDER));
+    if checked {
+        let w = r.right - r.left;
+        let h = r.bottom - r.top;
+        let pen = CreatePen(PS_SOLID, 2, C_BLACK);
+        let old = SelectObject(dc, pen);
+        let _ = MoveToEx(dc, r.left + w / 4, r.top + h / 2, None);
+        let _ = LineTo(dc, r.left + (w * 7) / 16, r.top + (h * 3) / 4);
+        let _ = LineTo(dc, r.left + (w * 4) / 5, r.top + h / 4);
+        SelectObject(dc, old);
+        let _ = DeleteObject(pen);
+    }
 }
 
 unsafe fn draw_txt(dc: windows::Win32::Graphics::Gdi::HDC, text: &str, mut r: RECT, font: HFONT, col: COLORREF, flags: u32) {
@@ -529,7 +550,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let cb_sz = ui.s(16);
             ui.chk_desktop = RECT { left: pad, top: cy1, right: w - pad, bottom: cy1 + ui.s(22) };
             let box1 = RECT { left: pad, top: cy1 + ui.s(3), right: pad + cb_sz, bottom: cy1 + ui.s(3) + cb_sz };
-            draw_round(dc, box1, ui.s(3), if ui.create_desktop { C_WHITE } else { C_BTN }, Some(C_BORDER));
+            draw_checkbox(dc, box1, ui.create_desktop, ui.s(3));
             draw_txt(
                 dc,
                 "Create Desktop shortcut",
@@ -542,7 +563,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let cy2 = cy1 + ui.s(30);
             ui.chk_launch = RECT { left: pad, top: cy2, right: w - pad, bottom: cy2 + ui.s(22) };
             let box2 = RECT { left: pad, top: cy2 + ui.s(3), right: pad + cb_sz, bottom: cy2 + ui.s(3) + cb_sz };
-            draw_round(dc, box2, ui.s(3), if ui.launch_after { C_WHITE } else { C_BTN }, Some(C_BORDER));
+            draw_checkbox(dc, box2, ui.launch_after, ui.s(3));
             draw_txt(
                 dc,
                 "Launch Driftframe when finished",
@@ -714,11 +735,20 @@ fn main() {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let hinst = GetModuleHandleW(None).unwrap_or_default();
         let cls = w!("DriftframeInstallerWnd");
+        let app_icon = windows::Win32::UI::WindowsAndMessaging::LoadIconW(
+            hinst,
+            PCWSTR(1 as *const u16),
+        )
+        .ok()
+        .filter(|ic| !ic.0.is_null())
+        .unwrap_or_default();
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(wndproc),
             hInstance: hinst.into(),
+            hIcon: app_icon,
+            hIconSm: app_icon,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             lpszClassName: cls,
             ..Default::default()

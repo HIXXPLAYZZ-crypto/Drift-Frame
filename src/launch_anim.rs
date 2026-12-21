@@ -145,9 +145,10 @@ impl LaunchAnimator {
         self.status.progress = 1.0;
     }
 
-    /// Starts the one-shot launch animation on the first visible open per process.
-    /// Returns `true` if the animation timer was started.
-    pub fn begin_if_eligible(&mut self, hwnd: windows::Win32::Foundation::HWND) -> bool {
+    /// Starts the one-shot launch animation lazily on the first visible open per process.
+    /// `start_instant` and the 16 ms timer are latched on the FIRST `WM_PAINT` so window
+    /// creation and DWM mapping latency never eat into the 180 ms ease-out animation.
+    pub fn begin_if_eligible(&mut self, _hwnd: windows::Win32::Foundation::HWND) -> bool {
         let win_anim = windows_client_animations_enabled();
         self.status.windows_animations_enabled = win_anim;
         let (should_run, reason) = decide_launch_animation(false, self.status.consumed, win_anim);
@@ -166,18 +167,28 @@ impl LaunchAnimator {
         }
 
         let (op, off, _) = evaluate_frame(0.0);
-        self.start_instant = Some(Instant::now());
+        self.start_instant = None; // Latched on first WM_PAINT!
         self.status.played = true;
         self.status.active = true;
-        self.status.timer_running = true;
+        self.status.timer_running = false;
         self.status.skipped_reason = None;
         self.status.current_opacity = op;
         self.status.current_offset_px = off;
         self.status.progress = 0.0;
-        unsafe {
-            SetTimer(hwnd, TIMER_LAUNCH_ANIM_ID, LAUNCH_ANIM_INTERVAL_MS, None);
-        }
         true
+    }
+
+    /// Called at the start of `paint_ui`. If armed and not yet started, latches
+    /// `start_instant = Instant::now()` and starts the 16 ms timer so frame 0 renders
+    /// at the exact spec starting state (0.88 opacity, +6 px downward offset).
+    pub fn on_paint_start(&mut self, hwnd: windows::Win32::Foundation::HWND) {
+        if self.status.active && self.start_instant.is_none() {
+            self.start_instant = Some(Instant::now());
+            self.status.timer_running = true;
+            unsafe {
+                SetTimer(hwnd, TIMER_LAUNCH_ANIM_ID, LAUNCH_ANIM_INTERVAL_MS, None);
+            }
+        }
     }
 
     /// Advances the animation on a `TIMER_LAUNCH_ANIM_ID` tick.
@@ -191,7 +202,7 @@ impl LaunchAnimator {
         let elapsed_ms = self
             .start_instant
             .map(|s| s.elapsed().as_secs_f64() * 1000.0)
-            .unwrap_or(LAUNCH_ANIM_DURATION_MS);
+            .unwrap_or(0.0);
         let (op, off, done) = evaluate_frame(elapsed_ms);
         self.status.current_opacity = op;
         self.status.current_offset_px = off;
@@ -226,7 +237,7 @@ impl LaunchAnimator {
         let elapsed_ms = self
             .start_instant
             .map(|s| s.elapsed().as_secs_f64() * 1000.0)
-            .unwrap_or(LAUNCH_ANIM_DURATION_MS);
+            .unwrap_or(0.0);
         let (op, off, done) = evaluate_frame(elapsed_ms);
         if done {
             return None;

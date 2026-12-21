@@ -34,7 +34,16 @@ pub fn add_tray_icon(hwnd: HWND, tip: &str) -> Result<(), String> {
         nid.uID = TRAY_ICON_ID;
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_TRAYICON;
-        nid.hIcon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
+        nid.hIcon = {
+            let hinst = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).ok();
+            // Load embedded Driftframe icon (resource ID 1 from winresource); fall back cleanly.
+            let embedded = hinst
+                .and_then(|h| LoadIconW(h, PCWSTR(1 as *const u16)).ok())
+                .filter(|ic| !ic.0.is_null());
+            embedded
+                .or_else(|| LoadIconW(None, IDI_APPLICATION).ok())
+                .unwrap_or_default()
+        };
         copy_tip(&mut nid.szTip, tip);
         if Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
             Ok(())

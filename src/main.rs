@@ -27,9 +27,9 @@ use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_D
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
     CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect,
-    InvalidateRect, RoundRect, SelectObject, SetBkMode, SetTextColor, DT_CENTER, DT_END_ELLIPSIS,
-    DT_LEFT, DT_SINGLELINE, DT_VCENTER, HBITMAP, HDC, HFONT, PAINTSTRUCT, PS_SOLID, SRCCOPY,
-    TRANSPARENT,
+    InvalidateRect, RoundRect, SelectObject, SetBkMode, SetTextColor, UpdateWindow, DT_CENTER,
+    DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, HBITMAP, HDC, HFONT, PAINTSTRUCT,
+    PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -891,6 +891,13 @@ unsafe fn draw_toggle(dc: HDC, x: i32, y: i32, w: i32, h: i32, on: bool) {
 }
 
 unsafe fn paint_ui(hwnd: HWND, ui: &mut UiState) {
+    // Latch animation start on the very first WM_PAINT so window creation / DWM mapping
+    // never consumes the 180 ms ease-out animation before pixels appear.
+    ui.launch_animator.on_paint_start(hwnd);
+    if ui.launch_animator.status.active {
+        ui.core.state.lock().launch_anim = ui.launch_animator.status.clone();
+    }
+
     let mut ps = PAINTSTRUCT::default();
     let dc = BeginPaint(hwnd, &mut ps);
     let mut rc = RECT::default();
@@ -2713,11 +2720,20 @@ fn main() {
         };
 
         let ui_cls = w!("DriftframeControlWnd");
+        let app_icon = windows::Win32::UI::WindowsAndMessaging::LoadIconW(
+            hinst,
+            PCWSTR(1 as *const u16),
+        )
+        .ok()
+        .filter(|ic| !ic.0.is_null())
+        .unwrap_or_default();
         let ui_wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(ui_wndproc),
             hInstance: hinst.into(),
+            hIcon: app_icon,
+            hIconSm: app_icon,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             lpszClassName: ui_cls,
             ..Default::default()
@@ -2768,14 +2784,14 @@ fn main() {
         // Reveal the window immediately without waiting for GPU init, video probing,
         // thumbnails, or disk reads. Controls accept input right away.
         if !quiet {
-            let _ = ShowWindow(ui_hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(ui_hwnd);
-            core.refresh_foreground_state();
             let ui_ref = &mut *ui_ptr;
             ui_ref.launch_animator.begin_if_eligible(ui_hwnd);
             core.state.lock().launch_anim = ui_ref.launch_animator.status.clone();
+            let _ = ShowWindow(ui_hwnd, SW_SHOW);
+            let _ = UpdateWindow(ui_hwnd);
+            let _ = SetForegroundWindow(ui_hwnd);
+            core.refresh_foreground_state();
             SetTimer(ui_hwnd, TIMER_UI_REFRESH_ID, 350, None);
-            let _ = InvalidateRect(ui_hwnd, None, false);
         } else {
             let ui_ref = &mut *ui_ptr;
             ui_ref.launch_animator.mark_quiet_startup();

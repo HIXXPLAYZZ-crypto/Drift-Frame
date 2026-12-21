@@ -1,5 +1,14 @@
+use std::path::PathBuf;
+
 fn main() {
+    let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    let ico_path = manifest_dir.parent().unwrap().join("assets").join("Driftframe.ico");
+    println!("cargo:rerun-if-changed={}", ico_path.display());
+
     let mut res = winresource::WindowsResource::new();
+    if ico_path.is_file() {
+        res.set_icon(&ico_path.to_string_lossy());
+    }
     res.set_manifest(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
@@ -25,5 +34,5 @@ fn main() {
   </application>
 </assembly>"#,
     );
-    let _ = res.compile();
+    res.compile().expect("Failed to compile installer resources and Driftframe icon");
 }

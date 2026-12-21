@@ -25,13 +25,19 @@ fn main() {
     println!("cargo:rustc-link-lib=dylib=d3d11");
     println!("cargo:rustc-link-lib=dylib=dxgi");
 
-    // Embed Windows manifest (Per-Monitor V2 DPI awareness + Win11 compatibility).
+    println!("cargo:rerun-if-changed=assets/Driftframe.ico");
+
+    // Embed Driftframe icon + Windows manifest (Per-Monitor V2 DPI awareness + Win11 compatibility).
     let mut res = winresource::WindowsResource::new();
+    let ico_path = manifest_dir.join("assets").join("Driftframe.ico");
+    if ico_path.is_file() {
+        res.set_icon(&ico_path.to_string_lossy());
+    }
     res.set_manifest(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <assemblyIdentity version="0.1.0.0" processorArchitecture="amd64" name="LiveWallpaper" type="win32"/>
-  <description>LiveWallpaper - Native GPU-accelerated live video wallpaper</description>
+  <description>Driftframe - Native GPU-accelerated live video wallpaper</description>
   <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
     <application>
       <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
@@ -45,5 +51,5 @@ fn main() {
   </application>
 </assembly>"#,
     );
-    let _ = res.compile();
+    res.compile().expect("Failed to compile Windows resources and Driftframe icon");
 }
