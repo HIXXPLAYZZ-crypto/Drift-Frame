@@ -71,11 +71,13 @@ if [[ -f "assets/Driftframe.png" ]] && command -v sips >/dev/null 2>&1 && comman
 fi
 
 if [[ -n "${DRIFTFRAME_CODESIGN_ID:-}" ]]; then
-  echo "Signing Driftframe.app with authorized identity..."
-  codesign --force --options runtime --timestamp --sign "$DRIFTFRAME_CODESIGN_ID" "$APP"
-  codesign --verify --strict --verbose=2 "$APP"
+  echo "Signing Driftframe.app with authorized Developer ID identity..."
+  codesign --force --deep --options runtime --timestamp --sign "$DRIFTFRAME_CODESIGN_ID" "$APP"
+  codesign --verify --deep --strict --verbose=2 "$APP"
 else
-  echo "NOTICE: DRIFTFRAME_CODESIGN_ID not set — packaging UNSIGNED build (no Gatekeeper bypass)."
+  echo "NOTICE: DRIFTFRAME_CODESIGN_ID not set — applying ad-hoc signature only (required for valid Apple Silicon bundle seal; NOT notarized for Gatekeeper)."
+  codesign --force --deep --sign - "$APP"
+  codesign --verify --deep --strict --verbose=2 "$APP"
 fi
 
 cp -R "$APP" "$STAGE/"
