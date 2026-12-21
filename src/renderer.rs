@@ -1,5 +1,4 @@
 use parking_lot::{Condvar, Mutex};
-use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_void;
@@ -150,108 +149,7 @@ struct ShaderParams {
     input_mode: i32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PlaybackMetrics {
-    pub active: bool,
-    pub playing: bool,
-    pub paused: bool,
-    pub pause_reason: Option<String>,
-    pub file_path: Option<String>,
-    pub decoder_name: String,
-    pub hw_accel: bool,
-    pub gpu_adapter: String,
-    pub source_width: i32,
-    pub source_height: i32,
-    pub source_fps: f64,
-    pub presented_fps: f64,
-    pub duration_sec: f64,
-    pub position_sec: f64,
-    pub total_frames: u64,
-    pub decode_calls: u64,
-    pub present_calls: u64,
-    pub renderer_ticks: u64,
-    pub active_renderers: u32,
-    pub unloaded: bool,
-    pub unload_count: u64,
-    pub last_unload_reason: Option<String>,
-    pub last_resume_ms: f64,
-    pub queued_cmds: usize,
-    pub dropped_frames: u64,
-    pub failed_presents: u64,
-    pub missed_presents: u64,
-    pub steady_overruns: u64,
-    pub decode_avg_ms: f64,
-    pub decode_max_ms: f64,
-    pub lock_wait_avg_ms: f64,
-    pub lock_wait_max_ms: f64,
-    pub present_avg_ms: f64,
-    pub present_max_ms: f64,
-    pub loop_boundary_avg_ms: f64,
-    pub loop_boundary_max_ms: f64,
-    pub resume_max_ms: f64,
-    pub resume_count: u64,
-    pub time_to_first_frame_ms: f64,
-    pub last_resume_was_cold: bool,
-    pub prebuffer_stale_dropped: u64,
-    pub last_present_hr: Option<String>,
-    pub loop_count: u64,
-    pub last_loop_gap_ms: f64,
-    pub worst_loop_gap_ms: f64,
-    pub last_error: Option<String>,
-}
-
-impl Default for PlaybackMetrics {
-    fn default() -> Self {
-        Self {
-            active: false,
-            playing: false,
-            paused: false,
-            pause_reason: None,
-            file_path: None,
-            decoder_name: String::new(),
-            hw_accel: false,
-            gpu_adapter: String::new(),
-            source_width: 0,
-            source_height: 0,
-            source_fps: 0.0,
-            presented_fps: 0.0,
-            duration_sec: 0.0,
-            position_sec: 0.0,
-            total_frames: 0,
-            decode_calls: 0,
-            present_calls: 0,
-            renderer_ticks: 0,
-            active_renderers: 0,
-            unloaded: false,
-            unload_count: 0,
-            last_unload_reason: None,
-            last_resume_ms: 0.0,
-            queued_cmds: 0,
-            dropped_frames: 0,
-            failed_presents: 0,
-            missed_presents: 0,
-            steady_overruns: 0,
-            decode_avg_ms: 0.0,
-            decode_max_ms: 0.0,
-            lock_wait_avg_ms: 0.0,
-            lock_wait_max_ms: 0.0,
-            present_avg_ms: 0.0,
-            present_max_ms: 0.0,
-            loop_boundary_avg_ms: 0.0,
-            loop_boundary_max_ms: 0.0,
-            resume_max_ms: 0.0,
-            resume_count: 0,
-            time_to_first_frame_ms: 0.0,
-            last_resume_was_cold: false,
-            prebuffer_stale_dropped: 0,
-            last_present_hr: None,
-            loop_count: 0,
-            last_loop_gap_ms: 0.0,
-            worst_loop_gap_ms: 0.0,
-            last_error: None,
-        }
-    }
-}
+pub use driftframe_core::types::PlaybackMetrics;
 
 pub enum RenderCmd {
     Load {

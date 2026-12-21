@@ -12,7 +12,6 @@
 //! - Zero new dependencies; software premultiplied RGB blend onto a 32-bit DIB
 //!   takes < 0.3 ms per frame.
 
-use serde::Serialize;
 use std::time::Instant;
 use windows::Win32::Foundation::COLORREF;
 use windows::Win32::Graphics::Gdi::{
@@ -29,42 +28,7 @@ pub const LAUNCH_ANIM_START_OFFSET_PX: f64 = 6.0;
 pub const TIMER_LAUNCH_ANIM_ID: usize = 3;
 pub const LAUNCH_ANIM_INTERVAL_MS: u32 = 16;
 
-#[derive(Debug, Clone, Serialize)]
-pub struct LaunchAnimationStatus {
-    pub consumed: bool,
-    pub played: bool,
-    pub active: bool,
-    pub timer_running: bool,
-    pub skipped_reason: Option<String>,
-    pub windows_animations_enabled: bool,
-    pub duration_ms: u32,
-    pub start_opacity: f64,
-    pub start_offset_px: f64,
-    pub current_opacity: f64,
-    pub current_offset_px: f64,
-    pub progress: f64,
-    pub ticks: u64,
-}
-
-impl Default for LaunchAnimationStatus {
-    fn default() -> Self {
-        Self {
-            consumed: false,
-            played: false,
-            active: false,
-            timer_running: false,
-            skipped_reason: None,
-            windows_animations_enabled: true,
-            duration_ms: LAUNCH_ANIM_DURATION_MS as u32,
-            start_opacity: LAUNCH_ANIM_START_OPACITY,
-            start_offset_px: LAUNCH_ANIM_START_OFFSET_PX,
-            current_opacity: 1.0,
-            current_offset_px: 0.0,
-            progress: 1.0,
-            ticks: 0,
-        }
-    }
-}
+pub use driftframe_core::types::LaunchAnimationStatus;
 
 /// Cubic ease-out with clamping: zero overshoot, zero bounce.
 pub fn ease_out_cubic(t: f64) -> f64 {
@@ -83,22 +47,7 @@ pub fn evaluate_frame(elapsed_ms: f64) -> (f64, f64, bool) {
     (opacity, offset_px, done)
 }
 
-/// Pure policy check determining whether the launch animation should run.
-pub fn decide_launch_animation(
-    quiet_startup: bool,
-    already_consumed: bool,
-    windows_animations_enabled: bool,
-) -> (bool, Option<&'static str>) {
-    if quiet_startup {
-        (false, Some("quiet_startup"))
-    } else if already_consumed {
-        (false, Some("already_played"))
-    } else if !windows_animations_enabled {
-        (false, Some("animations_disabled"))
-    } else {
-        (true, None)
-    }
-}
+pub use driftframe_core::policy::decide_launch_animation;
 
 /// Queries Windows' "Animation effects" / Reduce Motion setting (`SPI_GETCLIENTAREAANIMATION`).
 pub fn windows_client_animations_enabled() -> bool {

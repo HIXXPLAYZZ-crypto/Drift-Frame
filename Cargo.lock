@@ -63,6 +63,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "driftframe-core"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "rand",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "driftframe-linux"
+version = "0.1.0"
+dependencies = [
+ "driftframe-core",
+ "parking_lot",
+ "serde_json",
+]
+
+[[package]]
+name = "driftframe-macos"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "driftframe-core",
+ "parking_lot",
+ "serde_json",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -134,6 +164,7 @@ name = "live-wallpaper"
 version = "0.1.0"
 dependencies = [
  "cc",
+ "driftframe-core",
  "hex",
  "parking_lot",
  "rand",
