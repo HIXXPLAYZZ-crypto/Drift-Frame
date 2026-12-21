@@ -22,6 +22,7 @@ use std::time::Duration;
 
 use crate::config::{AppConfig, FitMode};
 use crate::converter::ConversionStatus;
+use crate::launch_anim::LaunchAnimationStatus;
 use crate::probe::{probe_video_file, validate_local_video_path};
 use crate::renderer::PlaybackMetrics;
 
@@ -43,6 +44,7 @@ pub struct StatusSnapshot {
     pub conversion: ConversionStatus,
     pub api_bind: String,
     pub memory_mb: f64,
+    pub launch_animation: LaunchAnimationStatus,
 }
 
 pub enum ApiAction {

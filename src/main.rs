@@ -5,6 +5,7 @@ mod config;
 mod converter;
 mod desktop;
 mod foreground;
+mod launch_anim;
 mod probe;
 mod renderer;
 mod startup;
@@ -52,7 +53,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MB_OK, MSG, SW_HIDE, SW_RESTORE, SW_SHOW, WM_ACTIVATEAPP, WM_APP, WM_CLOSE, WM_CREATE,
     WM_DESTROY, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_POWERBROADCAST,
-    WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    WM_SIZE, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
     WS_DISABLED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_MINIMIZEBOX,
     WS_OVERLAPPED, WS_POPUP, WS_SYSMENU,
 };
@@ -66,6 +67,9 @@ use desktop::{
     attach_wallpaper_window, refresh_wallpaper_bounds, restore_normal_desktop, DesktopAttachInfo,
 };
 use foreground::{classify_foreground_window, ForegroundMonitor, ForegroundState, WM_FOREGROUND_CHANGED};
+use launch_anim::{
+    blend_content_region, LaunchAnimationStatus, LaunchAnimator, TIMER_LAUNCH_ANIM_ID,
+};
 use probe::{probe_video_file, validate_local_video_path, ProbeInfo};
 use renderer::{RenderCmd, RendererHandle};
 use startup::{is_start_with_windows_enabled, set_start_with_windows};
@@ -194,6 +198,7 @@ struct SharedState {
     status_message: String,
     api_bind: String,
     recovery_attempts: u32,
+    launch_anim: LaunchAnimationStatus,
 }
 
 struct AppCore {
@@ -434,6 +439,7 @@ impl AppCore {
             conversion: self.converter.snapshot(),
             api_bind: st.api_bind.clone(),
             memory_mb: process_memory_mb(),
+            launch_animation: st.launch_anim.clone(),
         }
     }
 
@@ -684,6 +690,7 @@ struct UiState {
     font_body_bold: HFONT,
     font_small: HFONT,
     font_small_bold: HFONT,
+    launch_animator: LaunchAnimator,
     _fg_monitor: Option<ForegroundMonitor>,
 }
 
@@ -961,10 +968,33 @@ unsafe fn paint_ui(hwnd: HWND, ui: &mut UiState) {
 
     let content_top = tab_h + ui.s(22);
 
-    match ui.tab {
-        ActiveTab::NowPlaying => paint_now_playing(mem, ui, w, h, pad, content_top),
-        ActiveTab::Recent => paint_recent(mem, ui, w, h, pad, content_top),
-        ActiveTab::Settings => paint_settings(mem, ui, w, h, pad, content_top),
+    if let Some((opacity, offset_y)) = ui.launch_animator.active_transform(ui.dpi) {
+        // Render ONLY the main content into a separate surface and blend it over solid C_BG
+        // shifted down by `offset_y`. Title bar, window bounds, and tab bar stay fixed.
+        let c_mem = CreateCompatibleDC(dc);
+        let c_bmp = CreateCompatibleBitmap(dc, w, h);
+        let old_c = SelectObject(c_mem, c_bmp);
+        let c_bg_br = CreateSolidBrush(C_BG);
+        FillRect(c_mem, &rc, c_bg_br);
+        let _ = DeleteObject(c_bg_br);
+
+        match ui.tab {
+            ActiveTab::NowPlaying => paint_now_playing(c_mem, ui, w, h, pad, content_top),
+            ActiveTab::Recent => paint_recent(c_mem, ui, w, h, pad, content_top),
+            ActiveTab::Settings => paint_settings(c_mem, ui, w, h, pad, content_top),
+        }
+
+        let content_y = (tab_h + 1).min(h);
+        blend_content_region(mem, c_mem, w, h, content_y, C_BG, opacity, offset_y);
+        SelectObject(c_mem, old_c);
+        let _ = DeleteObject(c_bmp);
+        let _ = DeleteDC(c_mem);
+    } else {
+        match ui.tab {
+            ActiveTab::NowPlaying => paint_now_playing(mem, ui, w, h, pad, content_top),
+            ActiveTab::Recent => paint_recent(mem, ui, w, h, pad, content_top),
+            ActiveTab::Settings => paint_settings(mem, ui, w, h, pad, content_top),
+        }
     }
 
     let _ = BitBlt(dc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
@@ -2264,8 +2294,10 @@ unsafe extern "system" fn ui_wndproc(
             let vk = wparam.0 as u32;
             let ctrl = (GetKeyState(0x11) as u16 & 0x8000) != 0;
             if vk == 0x1B {
-                // Esc hides window to tray & stops UI refresh timer.
+                // Esc hides window to tray & stops UI/animation timers immediately.
                 ui.preview_player.stop();
+                ui.launch_animator.stop(hwnd);
+                ui.core.state.lock().launch_anim = ui.launch_animator.status.clone();
                 let _ = KillTimer(hwnd, TIMER_UI_REFRESH_ID);
                 let _ = ShowWindow(hwnd, SW_HIDE);
             } else if ctrl && vk == '1' as u32 {
@@ -2279,8 +2311,22 @@ unsafe extern "system" fn ui_wndproc(
             }
             LRESULT(0)
         }
+        WM_SIZE => {
+            // Stop launch animation ticks immediately if minimized.
+            if wparam.0 == 1 /* SIZE_MINIMIZED */ && ui.launch_animator.status.active {
+                ui.launch_animator.stop(hwnd);
+                ui.core.state.lock().launch_anim = ui.launch_animator.status.clone();
+            }
+            LRESULT(0)
+        }
         WM_TIMER => {
-            if wparam.0 == TIMER_UI_REFRESH_ID {
+            if wparam.0 == TIMER_LAUNCH_ANIM_ID {
+                let needs_paint = ui.launch_animator.on_tick(hwnd);
+                ui.core.state.lock().launch_anim = ui.launch_animator.status.clone();
+                if needs_paint {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            } else if wparam.0 == TIMER_UI_REFRESH_ID {
                 if ui.core.converter.snapshot().running {
                     let _ = InvalidateRect(hwnd, None, false);
                 }
@@ -2402,14 +2448,18 @@ unsafe extern "system" fn ui_wndproc(
             LRESULT(0)
         }
         WM_CLOSE => {
-            // Hide to tray and stop UI repaint timer so controller stays completely idle.
+            // Hide to tray and stop UI/animation timers so controller stays completely idle.
             ui.preview_player.stop();
+            ui.launch_animator.stop(hwnd);
+            ui.core.state.lock().launch_anim = ui.launch_animator.status.clone();
             let _ = KillTimer(hwnd, TIMER_UI_REFRESH_ID);
             let _ = ShowWindow(hwnd, SW_HIDE);
             LRESULT(0)
         }
         WM_DESTROY => {
             ui.preview_player.stop();
+            ui.launch_animator.stop(hwnd);
+            ui.core.state.lock().launch_anim = ui.launch_animator.status.clone();
             ui.clear_thumb_bitmaps();
             ui._fg_monitor = None;
             let _ = KillTimer(hwnd, TIMER_UI_REFRESH_ID);
@@ -2608,30 +2658,8 @@ fn main() {
             }
         }
 
-        let (attach_info, attach_error) =
-            match attach_wallpaper_window(wp_hwnd, cfg.monitor.as_deref()) {
-                Ok(info) => (Some(info), None),
-                Err(e) => (None, Some(e)),
-            };
-
-        let renderer = if let Some(ref info) = attach_info {
-            match RendererHandle::spawn(wp_hwnd, info.width as u32, info.height as u32) {
-                Ok(r) => Some(r),
-                Err(e) => {
-                    let _ = MessageBoxW(
-                        HWND::default(),
-                        PCWSTR(wide_null(&format!("GPU renderer initialization failed:\n{e}")).as_ptr()),
-                        w!("Driftframe"),
-                        MB_OK | MB_ICONERROR,
-                    );
-                    None
-                }
-            }
-        } else {
-            None
-        };
-
         let api_port = cfg.api_port;
+        let monitor_pref = cfg.monitor.clone();
         let taskbar_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
 
         let core = Arc::new(AppCore {
@@ -2640,17 +2668,22 @@ fn main() {
                 applied_probe: None,
                 applied_thumb: None,
                 pending: None,
-                attach_info,
-                attach_error,
+                attach_info: None,
+                attach_error: None,
                 missing_file: false,
                 manual_paused: false,
                 locked_or_sleeping: false,
-                fg_state: ForegroundState::Desktop,
-                status_message: "Ready".to_string(),
+                fg_state: if quiet {
+                    ForegroundState::Desktop
+                } else {
+                    ForegroundState::DriftframeUi
+                },
+                status_message: "Loading…".to_string(),
                 api_bind: format!("127.0.0.1:{api_port}"),
                 recovery_attempts: 0,
+                launch_anim: LaunchAnimationStatus::default(),
             }),
-            renderer: Mutex::new(renderer),
+            renderer: Mutex::new(None),
             converter: Arc::new(ConverterHandle::new()),
             ui_hwnd: Mutex::new(0),
             wp_hwnd: Mutex::new(wp_hwnd.0 as isize),
@@ -2707,6 +2740,7 @@ fn main() {
             font_body_bold: HFONT::default(),
             font_small: HFONT::default(),
             font_small_bold: HFONT::default(),
+            launch_animator: LaunchAnimator::new(),
             _fg_monitor: None,
         });
         let ui_ptr = Box::into_raw(ui_state);
@@ -2730,18 +2764,70 @@ fn main() {
         *core.ui_hwnd.lock() = ui_hwnd.0 as isize;
 
         let _ = add_tray_icon(ui_hwnd, "Driftframe");
-        core.refresh_foreground_state();
-        core.restore_saved_wallpaper();
 
+        // Reveal the window immediately without waiting for GPU init, video probing,
+        // thumbnails, or disk reads. Controls accept input right away.
         if !quiet {
             let _ = ShowWindow(ui_hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(ui_hwnd);
+            core.refresh_foreground_state();
+            let ui_ref = &mut *ui_ptr;
+            ui_ref.launch_animator.begin_if_eligible(ui_hwnd);
+            core.state.lock().launch_anim = ui_ref.launch_animator.status.clone();
             SetTimer(ui_hwnd, TIMER_UI_REFRESH_ID, 350, None);
+            let _ = InvalidateRect(ui_hwnd, None, false);
+        } else {
+            let ui_ref = &mut *ui_ptr;
+            ui_ref.launch_animator.mark_quiet_startup();
+            core.state.lock().launch_anim = ui_ref.launch_animator.status.clone();
             core.refresh_foreground_state();
         }
 
-        // Pre-warm missing thumbnails in background on startup (low priority).
+        // Attach wallpaper surface, create GPU renderer, restore saved video, and warm
+        // thumbnails on a background thread so the UI never blocks on cold launch.
         let bg_core = Arc::clone(&core);
+        let wp_hwnd_raw = wp_hwnd.0 as isize;
         thread::spawn(move || {
+            let wp = HWND(wp_hwnd_raw as *mut _);
+            let (attach_info, attach_error) =
+                match attach_wallpaper_window(wp, monitor_pref.as_deref()) {
+                    Ok(info) => (Some(info), None),
+                    Err(e) => (None, Some(e)),
+                };
+            let renderer = if let Some(ref info) = attach_info {
+                match RendererHandle::spawn(wp, info.width as u32, info.height as u32) {
+                    Ok(r) => Some(r),
+                    Err(e) => {
+                        let _ = MessageBoxW(
+                            HWND::default(),
+                            PCWSTR(
+                                wide_null(&format!("GPU renderer initialization failed:\n{e}"))
+                                    .as_ptr(),
+                            ),
+                            w!("Driftframe"),
+                            MB_OK | MB_ICONERROR,
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            {
+                let mut st = bg_core.state.lock();
+                st.attach_info = attach_info;
+                st.attach_error = attach_error;
+            }
+            *bg_core.renderer.lock() = renderer;
+            // Ensure pause state reflects current foreground BEFORE loading video so
+            // the decoder never starts ticking while Driftframe UI is in front.
+            bg_core.apply_pause_state();
+            bg_core.restore_saved_wallpaper();
+            let uih = HWND(*bg_core.ui_hwnd.lock() as *mut _);
+            if !uih.0.is_null() {
+                let _ = PostMessageW(uih, WM_API_SYNC, WPARAM(0), LPARAM(0));
+            }
+
             let recent = bg_core.state.lock().config.recent.clone();
             let mut changed = false;
             for item in recent {
