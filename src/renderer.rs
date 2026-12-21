@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -177,6 +177,23 @@ pub struct PlaybackMetrics {
     pub last_resume_ms: f64,
     pub queued_cmds: usize,
     pub dropped_frames: u64,
+    pub failed_presents: u64,
+    pub missed_presents: u64,
+    pub steady_overruns: u64,
+    pub decode_avg_ms: f64,
+    pub decode_max_ms: f64,
+    pub lock_wait_avg_ms: f64,
+    pub lock_wait_max_ms: f64,
+    pub present_avg_ms: f64,
+    pub present_max_ms: f64,
+    pub loop_boundary_avg_ms: f64,
+    pub loop_boundary_max_ms: f64,
+    pub resume_max_ms: f64,
+    pub resume_count: u64,
+    pub time_to_first_frame_ms: f64,
+    pub last_resume_was_cold: bool,
+    pub prebuffer_stale_dropped: u64,
+    pub last_present_hr: Option<String>,
     pub loop_count: u64,
     pub last_loop_gap_ms: f64,
     pub worst_loop_gap_ms: f64,
@@ -211,6 +228,23 @@ impl Default for PlaybackMetrics {
             last_resume_ms: 0.0,
             queued_cmds: 0,
             dropped_frames: 0,
+            failed_presents: 0,
+            missed_presents: 0,
+            steady_overruns: 0,
+            decode_avg_ms: 0.0,
+            decode_max_ms: 0.0,
+            lock_wait_avg_ms: 0.0,
+            lock_wait_max_ms: 0.0,
+            present_avg_ms: 0.0,
+            present_max_ms: 0.0,
+            loop_boundary_avg_ms: 0.0,
+            loop_boundary_max_ms: 0.0,
+            resume_max_ms: 0.0,
+            resume_count: 0,
+            time_to_first_frame_ms: 0.0,
+            last_resume_was_cold: false,
+            prebuffer_stale_dropped: 0,
+            last_present_hr: None,
             loop_count: 0,
             last_loop_gap_ms: 0.0,
             worst_loop_gap_ms: 0.0,
@@ -693,8 +727,26 @@ fn upload_frame_into_slot(
     Ok(())
 }
 
-fn draw_and_present(d3d: &D3DContext, slot: &GpuFrameSlot, fit_mode: FitMode) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PresentOutcome {
+    Displayed,
+    Occluded,
+    Missed,
+    Failed(i32),
+}
+
+const DXGI_STATUS_OCCLUDED_HR: i32 = 0x087A_0001u32 as i32;
+const DXGI_ERROR_WAS_STILL_DRAWING_HR: i32 = 0x887A_000Au32 as i32;
+
+fn draw_and_present(
+    d3d: &D3DContext,
+    slot: &GpuFrameSlot,
+    fit_mode: FitMode,
+) -> (PresentOutcome, f64, f64) {
+    let lock_t0 = Instant::now();
     let _g = d3d.lock.mutex.lock();
+    let lock_wait_ms = lock_t0.elapsed().as_secs_f64() * 1000.0;
+    let t0 = Instant::now();
     let dst_w = d3d.width.max(1) as f32;
     let dst_h = d3d.height.max(1) as f32;
     let rot_steps = ((slot.rotation_deg % 360) + 360) % 360 / 90;
@@ -732,7 +784,7 @@ fn draw_and_present(d3d: &D3DContext, slot: &GpuFrameSlot, fit_mode: FitMode) {
         input_mode: if slot.format == LW_FMT_CPU_BGRA { 1 } else { 0 },
     };
 
-    unsafe {
+    let hr = unsafe {
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         if d3d
             .context
@@ -782,8 +834,19 @@ fn draw_and_present(d3d: &D3DContext, slot: &GpuFrameSlot, fit_mode: FitMode) {
         d3d.context.PSSetShaderResources(0, Some(&[None, None]));
 
         // Present immediately on our exact source-PTS schedule (no fake 30->60 duplication).
-        let _ = d3d.swapchain.Present(0, DXGI_PRESENT(0));
-    }
+        d3d.swapchain.Present(0, DXGI_PRESENT(0))
+    };
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let outcome = if hr.0 == DXGI_STATUS_OCCLUDED_HR {
+        PresentOutcome::Occluded
+    } else if hr.0 == DXGI_ERROR_WAS_STILL_DRAWING_HR {
+        PresentOutcome::Missed
+    } else if hr.is_err() {
+        PresentOutcome::Failed(hr.0)
+    } else {
+        PresentOutcome::Displayed
+    };
+    (outcome, lock_wait_ms, elapsed_ms)
 }
 
 fn open_decoder(d3d: &D3DContext, path: &str) -> Result<DecoderHandle, String> {
@@ -980,10 +1043,13 @@ fn spawn_prebuffer_worker(
     path: String,
     trim_start: f64,
     cancel: Arc<AtomicBool>,
+    gen: Arc<AtomicU64>,
+    my_gen: u64,
+    stale_dropped: Arc<AtomicU64>,
     out_slot: Arc<Mutex<Option<StagedLoop>>>,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.load(Ordering::Relaxed) || gen.load(Ordering::Acquire) != my_gen {
             return;
         }
         let Ok(dec) = open_decoder(&d3d, &path) else {
@@ -994,17 +1060,21 @@ fn spawn_prebuffer_worker(
                 let _ = lw_ff_seek(dec.ptr, trim_start);
             }
         }
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.load(Ordering::Relaxed) || gen.load(Ordering::Acquire) != my_gen {
+            stale_dropped.fetch_add(1, Ordering::Relaxed);
             return;
         }
         let mut slot: Option<GpuFrameSlot> = None;
         if read_one_slot(&d3d, &dec, &mut slot).is_ok() {
             if let Some(first_slot) = slot {
-                if !cancel.load(Ordering::Relaxed) {
-                    *out_slot.lock() = Some(StagedLoop {
+                let mut guard = out_slot.lock();
+                if !cancel.load(Ordering::Relaxed) && gen.load(Ordering::Acquire) == my_gen {
+                    *guard = Some(StagedLoop {
                         decoder: dec,
                         first_slot,
                     });
+                } else {
+                    stale_dropped.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
@@ -1013,15 +1083,47 @@ fn spawn_prebuffer_worker(
 
 fn stop_prebuffer(
     cancel: &Arc<AtomicBool>,
+    gen: &Arc<AtomicU64>,
     join: &mut Option<JoinHandle<()>>,
     staged: &Arc<Mutex<Option<StagedLoop>>>,
 ) {
+    gen.fetch_add(1, Ordering::Release);
     cancel.store(true, Ordering::SeqCst);
     *staged.lock() = None;
     if let Some(j) = join.take() {
         let _ = j.join();
     }
     *staged.lock() = None;
+}
+
+/// Cancels any in-flight prebuffer decode worker when entering a short warm pause,
+/// while preserving an already-completed (completely inert) `StagedLoop` so short
+/// pause/resume cycles don't thrash a second 4K60 D3D11VA decoder. `ReleaseMemory`
+/// (after 10s away or immediately on fullscreen/lock) always drops `StagedLoop`.
+fn quiesce_prebuffer_on_pause(
+    cancel: &Arc<AtomicBool>,
+    gen: &Arc<AtomicU64>,
+    join: &mut Option<JoinHandle<()>>,
+    staged: &Arc<Mutex<Option<StagedLoop>>>,
+) -> bool {
+    if staged.lock().is_some() {
+        // Worker already finished storing its inert loop slot; ensure thread handle is joined.
+        if let Some(j) = join.take() {
+            let _ = j.join();
+        }
+        return true;
+    }
+    // Worker is still active or hasn't populated staged: cancel and join immediately
+    // so zero decoding runs while paused.
+    gen.fetch_add(1, Ordering::Release);
+    cancel.store(true, Ordering::SeqCst);
+    if let Some(j) = join.take() {
+        let _ = j.join();
+    }
+    // Worker might have completed right before checking cancel; keep it if valid,
+    // wait — we bumped gen so drop anything stale cleanly.
+    *staged.lock() = None;
+    false
 }
 
 fn resize_swapchain(d3d: &mut D3DContext, width: u32, height: u32) {
@@ -1109,6 +1211,7 @@ impl CmdQueue {
 pub struct RendererHandle {
     queue: Arc<CmdQueue>,
     metrics: Arc<Mutex<PlaybackMetrics>>,
+    pending_resume_t0: Arc<Mutex<Option<Instant>>>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -1118,6 +1221,8 @@ impl RendererHandle {
         let queue_bg = Arc::clone(&queue);
         let metrics = Arc::new(Mutex::new(PlaybackMetrics::default()));
         let metrics_bg = Arc::clone(&metrics);
+        let pending_resume_t0 = Arc::new(Mutex::new(None::<Instant>));
+        let pending_resume_t0_bg = Arc::clone(&pending_resume_t0);
         let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), String>>(1);
         let hwnd_val = hwnd.0 as isize;
 
@@ -1159,12 +1264,19 @@ impl RendererHandle {
             let mut frozen_still: Option<GpuFrameSlot> = None;
             let staged: Arc<Mutex<Option<StagedLoop>>> = Arc::new(Mutex::new(None));
             let mut staged_cancel = Arc::new(AtomicBool::new(false));
+            let prebuffer_gen = Arc::new(AtomicU64::new(0));
+            let prebuffer_stale_dropped = Arc::new(AtomicU64::new(0));
             let mut prebuffer_join: Option<JoinHandle<()>> = None;
             let mut prebuffer_started = false;
             let mut unloaded = false;
             let mut unload_count: u64 = 0;
             let mut last_unload_reason: Option<String> = None;
             let mut last_resume_ms: f64 = 0.0;
+            let mut resume_max_ms: f64 = 0.0;
+            let mut resume_count: u64 = 0;
+            let mut time_to_first_frame_ms: f64 = 0.0;
+            let mut last_resume_was_cold = false;
+            let mut awaiting_first_frame_after_resume = false;
 
             let mut loop_origin_instant = Instant::now();
             let mut loop_origin_pts = 0.0f64;
@@ -1177,6 +1289,19 @@ impl RendererHandle {
             let mut present_calls: u64 = 0;
             let mut renderer_ticks: u64 = 0;
             let mut dropped_frames: u64 = 0;
+            let mut failed_presents: u64 = 0;
+            let mut missed_presents: u64 = 0;
+            let mut steady_overruns: u64 = 0;
+            let mut decode_sum_ms: f64 = 0.0;
+            let mut decode_max_ms: f64 = 0.0;
+            let mut lock_wait_sum_ms: f64 = 0.0;
+            let mut lock_wait_max_ms: f64 = 0.0;
+            let mut present_sum_ms: f64 = 0.0;
+            let mut present_count_timed: u64 = 0;
+            let mut present_max_ms: f64 = 0.0;
+            let mut loop_boundary_sum_ms: f64 = 0.0;
+            let mut loop_boundary_max_ms: f64 = 0.0;
+            let mut last_present_hr: Option<String> = None;
             let mut loop_count: u64 = 0;
             let mut last_loop_gap_ms: f64 = 0.0;
             let mut worst_loop_gap_ms: f64 = 0.0;
@@ -1188,6 +1313,82 @@ impl RendererHandle {
             let mut hw_accel = false;
             let mut cur_pos_sec = 0.0f64;
             let mut last_error: Option<String> = None;
+
+            let record_present = |outcome: PresentOutcome,
+                                  lw_ms: f64,
+                                  p_ms: f64,
+                                  present_calls: &mut u64,
+                                  total_frames: &mut u64,
+                                  fps_window_frames: &mut u64,
+                                  failed_presents: &mut u64,
+                                  missed_presents: &mut u64,
+                                  lock_wait_sum_ms: &mut f64,
+                                  lock_wait_max_ms: &mut f64,
+                                  present_sum_ms: &mut f64,
+                                  present_count_timed: &mut u64,
+                                  present_max_ms: &mut f64,
+                                  last_present_hr: &mut Option<String>,
+                                  last_present_instant: &mut Option<Instant>,
+                                  count_in_fps: bool|
+             -> bool {
+                *lock_wait_sum_ms += lw_ms;
+                if lw_ms > *lock_wait_max_ms {
+                    *lock_wait_max_ms = lw_ms;
+                }
+                *present_sum_ms += p_ms;
+                *present_count_timed += 1;
+                if p_ms > *present_max_ms {
+                    *present_max_ms = p_ms;
+                }
+                match outcome {
+                    PresentOutcome::Displayed => {
+                        *present_calls += 1;
+                        *total_frames += 1;
+                        if count_in_fps {
+                            *fps_window_frames += 1;
+                        }
+                        *last_present_instant = Some(Instant::now());
+                        true
+                    }
+                    PresentOutcome::Occluded => {
+                        *missed_presents += 1;
+                        *last_present_hr = Some("DXGI_STATUS_OCCLUDED".to_string());
+                        false
+                    }
+                    PresentOutcome::Missed => {
+                        *missed_presents += 1;
+                        *last_present_hr = Some("DXGI_ERROR_WAS_STILL_DRAWING".to_string());
+                        false
+                    }
+                    PresentOutcome::Failed(code) => {
+                        *failed_presents += 1;
+                        *last_present_hr = Some(format!("0x{:08X}", code as u32));
+                        false
+                    }
+                }
+            };
+
+            let finish_resume_timer = |awaiting: &mut bool,
+                                       last_resume_ms: &mut f64,
+                                       resume_max_ms: &mut f64,
+                                       time_to_first_frame_ms: &mut f64,
+                                       resume_count: &mut u64,
+                                       t0_holder: &Arc<Mutex<Option<Instant>>>| {
+                if *awaiting {
+                    let ms = t0_holder
+                        .lock()
+                        .take()
+                        .map(|t0| t0.elapsed().as_secs_f64() * 1000.0)
+                        .unwrap_or(0.0);
+                    *last_resume_ms = ms;
+                    *time_to_first_frame_ms = ms;
+                    if ms > *resume_max_ms {
+                        *resume_max_ms = ms;
+                    }
+                    *resume_count += 1;
+                    *awaiting = false;
+                }
+            };
 
             let update_metrics = |metrics_bg: &Arc<Mutex<PlaybackMetrics>>,
                                   primary: &Option<DecoderHandle>,
@@ -1208,6 +1409,24 @@ impl RendererHandle {
                                   present_calls: u64,
                                   renderer_ticks: u64,
                                   dropped_frames: u64,
+                                  failed_presents: u64,
+                                  missed_presents: u64,
+                                  steady_overruns: u64,
+                                  decode_sum_ms: f64,
+                                  decode_max_ms: f64,
+                                  lock_wait_sum_ms: f64,
+                                  lock_wait_max_ms: f64,
+                                  present_sum_ms: f64,
+                                  present_count_timed: u64,
+                                  present_max_ms: f64,
+                                  loop_boundary_sum_ms: f64,
+                                  loop_boundary_max_ms: f64,
+                                  last_resume_ms: f64,
+                                  resume_max_ms: f64,
+                                  resume_count: u64,
+                                  time_to_first_frame_ms: f64,
+                                  last_resume_was_cold: bool,
+                                  last_present_hr: &Option<String>,
                                   loop_count: u64,
                                   last_loop_gap_ms: f64,
                                   worst_loop_gap_ms: f64,
@@ -1234,6 +1453,40 @@ impl RendererHandle {
                 m.active_renderers = ACTIVE_RENDERERS.load(Ordering::SeqCst);
                 m.queued_cmds = queue_bg.len();
                 m.dropped_frames = dropped_frames;
+                m.failed_presents = failed_presents;
+                m.missed_presents = missed_presents;
+                m.steady_overruns = steady_overruns;
+                m.decode_avg_ms = if decode_calls > 0 {
+                    decode_sum_ms / decode_calls as f64
+                } else {
+                    0.0
+                };
+                m.decode_max_ms = decode_max_ms;
+                m.lock_wait_avg_ms = if present_count_timed > 0 {
+                    lock_wait_sum_ms / present_count_timed as f64
+                } else {
+                    0.0
+                };
+                m.lock_wait_max_ms = lock_wait_max_ms;
+                m.present_avg_ms = if present_count_timed > 0 {
+                    present_sum_ms / present_count_timed as f64
+                } else {
+                    0.0
+                };
+                m.present_max_ms = present_max_ms;
+                m.loop_boundary_avg_ms = if loop_count > 0 {
+                    loop_boundary_sum_ms / loop_count as f64
+                } else {
+                    0.0
+                };
+                m.loop_boundary_max_ms = loop_boundary_max_ms;
+                m.last_resume_ms = last_resume_ms;
+                m.resume_max_ms = resume_max_ms;
+                m.resume_count = resume_count;
+                m.time_to_first_frame_ms = time_to_first_frame_ms;
+                m.last_resume_was_cold = last_resume_was_cold;
+                m.prebuffer_stale_dropped = prebuffer_stale_dropped.load(Ordering::Relaxed);
+                m.last_present_hr = last_present_hr.clone();
                 m.loop_count = loop_count;
                 m.last_loop_gap_ms = last_loop_gap_ms;
                 m.worst_loop_gap_ms = worst_loop_gap_ms;
@@ -1271,6 +1524,24 @@ impl RendererHandle {
                         present_calls,
                         renderer_ticks,
                         dropped_frames,
+                        failed_presents,
+                        missed_presents,
+                        steady_overruns,
+                        decode_sum_ms,
+                        decode_max_ms,
+                        lock_wait_sum_ms,
+                        lock_wait_max_ms,
+                        present_sum_ms,
+                        present_count_timed,
+                        present_max_ms,
+                        loop_boundary_sum_ms,
+                        loop_boundary_max_ms,
+                        last_resume_ms,
+                        resume_max_ms,
+                        resume_count,
+                        time_to_first_frame_ms,
+                        last_resume_was_cold,
+                        &last_present_hr,
                         loop_count,
                         last_loop_gap_ms,
                         worst_loop_gap_ms,
@@ -1291,13 +1562,20 @@ impl RendererHandle {
                             trim_end: te,
                             fit_mode: fm,
                         } => {
-                            stop_prebuffer(&staged_cancel, &mut prebuffer_join, &staged);
+                            stop_prebuffer(
+                                &staged_cancel,
+                                &prebuffer_gen,
+                                &mut prebuffer_join,
+                                &staged,
+                            );
                             primary = None;
                             current_slot = None;
                             frozen_still = None;
                             unloaded = false;
                             last_unload_reason = None;
                             prebuffer_started = false;
+                            awaiting_first_frame_after_resume = false;
+                            *pending_resume_t0_bg.lock() = None;
 
                             cur_path = Some(path.clone());
                             trim_start = ts.max(0.0);
@@ -1308,6 +1586,19 @@ impl RendererHandle {
                             present_calls = 0;
                             renderer_ticks = 0;
                             dropped_frames = 0;
+                            failed_presents = 0;
+                            missed_presents = 0;
+                            steady_overruns = 0;
+                            decode_sum_ms = 0.0;
+                            decode_max_ms = 0.0;
+                            lock_wait_sum_ms = 0.0;
+                            lock_wait_max_ms = 0.0;
+                            present_sum_ms = 0.0;
+                            present_count_timed = 0;
+                            present_max_ms = 0.0;
+                            loop_boundary_sum_ms = 0.0;
+                            loop_boundary_max_ms = 0.0;
+                            last_present_hr = None;
                             loop_count = 0;
                             last_loop_gap_ms = 0.0;
                             worst_loop_gap_ms = 0.0;
@@ -1338,16 +1629,38 @@ impl RendererHandle {
                                     primary = Some(dec);
                                     if let Some(ref pdec) = primary {
                                         decode_calls += 1;
-                                        if read_one_slot(&d3d, pdec, &mut current_slot).is_ok() {
+                                        let dt0 = Instant::now();
+                                        let rr = read_one_slot(&d3d, pdec, &mut current_slot);
+                                        let d_ms = dt0.elapsed().as_secs_f64() * 1000.0;
+                                        decode_sum_ms += d_ms;
+                                        if d_ms > decode_max_ms {
+                                            decode_max_ms = d_ms;
+                                        }
+                                        if rr.is_ok() {
                                             if let Some(ref s) = current_slot {
                                                 loop_origin_pts = s.pts_sec;
                                                 cur_pos_sec = s.pts_sec;
                                                 loop_origin_instant = Instant::now();
-                                                draw_and_present(&d3d, s, fit_mode);
-                                                present_calls += 1;
-                                                last_present_instant = Some(Instant::now());
-                                                total_frames = 1;
-                                                fps_window_frames = 1;
+                                                let (outcome, lw_ms, p_ms) =
+                                                    draw_and_present(&d3d, s, fit_mode);
+                                                let _ = record_present(
+                                                    outcome,
+                                                    lw_ms,
+                                                    p_ms,
+                                                    &mut present_calls,
+                                                    &mut total_frames,
+                                                    &mut fps_window_frames,
+                                                    &mut failed_presents,
+                                                    &mut missed_presents,
+                                                    &mut lock_wait_sum_ms,
+                                                    &mut lock_wait_max_ms,
+                                                    &mut present_sum_ms,
+                                                    &mut present_count_timed,
+                                                    &mut present_max_ms,
+                                                    &mut last_present_hr,
+                                                    &mut last_present_instant,
+                                                    true,
+                                                );
                                             }
                                         } else {
                                             last_error = Some(
@@ -1359,12 +1672,16 @@ impl RendererHandle {
                                     }
                                     // Only spin up loop prebuffer worker if NOT paused.
                                     if primary.is_some() && !paused {
+                                        let my_gen = prebuffer_gen.fetch_add(1, Ordering::AcqRel) + 1;
                                         staged_cancel = Arc::new(AtomicBool::new(false));
                                         prebuffer_join = Some(spawn_prebuffer_worker(
                                             Arc::clone(&d3d),
                                             path,
                                             trim_start,
                                             Arc::clone(&staged_cancel),
+                                            Arc::clone(&prebuffer_gen),
+                                            my_gen,
+                                            Arc::clone(&prebuffer_stale_dropped),
                                             Arc::clone(&staged),
                                         ));
                                         prebuffer_started = true;
@@ -1378,27 +1695,51 @@ impl RendererHandle {
                         RenderCmd::SetFitMode(fm) => {
                             fit_mode = fm;
                             // Re-render active frame or compact downscaled still once.
-                            if let Some(ref s) = current_slot {
-                                draw_and_present(&d3d, s, fit_mode);
-                                present_calls += 1;
-                            } else if let Some(ref still) = frozen_still {
-                                draw_and_present(&d3d, still, fit_mode);
-                                present_calls += 1;
+                            let target_slot = current_slot.as_ref().or(frozen_still.as_ref());
+                            if let Some(s) = target_slot {
+                                let (outcome, lw_ms, p_ms) = draw_and_present(&d3d, s, fit_mode);
+                                let _ = record_present(
+                                    outcome,
+                                    lw_ms,
+                                    p_ms,
+                                    &mut present_calls,
+                                    &mut total_frames,
+                                    &mut fps_window_frames,
+                                    &mut failed_presents,
+                                    &mut missed_presents,
+                                    &mut lock_wait_sum_ms,
+                                    &mut lock_wait_max_ms,
+                                    &mut present_sum_ms,
+                                    &mut present_count_timed,
+                                    &mut present_max_ms,
+                                    &mut last_present_hr,
+                                    &mut last_present_instant,
+                                    false,
+                                );
                             }
                         }
                         RenderCmd::SetTrim { start, end } => {
                             trim_start = start.max(0.0);
                             trim_end = end.filter(|&e| e > trim_start + 0.1);
-                            stop_prebuffer(&staged_cancel, &mut prebuffer_join, &staged);
+                            stop_prebuffer(
+                                &staged_cancel,
+                                &prebuffer_gen,
+                                &mut prebuffer_join,
+                                &staged,
+                            );
                             prebuffer_started = false;
                             if !paused && !unloaded {
                                 if let Some(ref p) = cur_path {
+                                    let my_gen = prebuffer_gen.fetch_add(1, Ordering::AcqRel) + 1;
                                     staged_cancel = Arc::new(AtomicBool::new(false));
                                     prebuffer_join = Some(spawn_prebuffer_worker(
                                         Arc::clone(&d3d),
                                         p.clone(),
                                         trim_start,
                                         Arc::clone(&staged_cancel),
+                                        Arc::clone(&prebuffer_gen),
+                                        my_gen,
+                                        Arc::clone(&prebuffer_stale_dropped),
                                         Arc::clone(&staged),
                                     ));
                                     prebuffer_started = true;
@@ -1406,7 +1747,12 @@ impl RendererHandle {
                             }
                         }
                         RenderCmd::ReleaseMemory(reason) => {
-                            stop_prebuffer(&staged_cancel, &mut prebuffer_join, &staged);
+                            stop_prebuffer(
+                                &staged_cancel,
+                                &prebuffer_gen,
+                                &mut prebuffer_join,
+                                &staged,
+                            );
                             prebuffer_started = false;
 
                             // Preserve one compact downscaled still (<= 1280x720) so the desktop
@@ -1441,12 +1787,22 @@ impl RendererHandle {
                             paused = p;
                             pause_reason = if p { reason } else { None };
                             if paused {
-                                stop_prebuffer(&staged_cancel, &mut prebuffer_join, &staged);
-                                prebuffer_started = false;
+                                prebuffer_started = quiesce_prebuffer_on_pause(
+                                    &staged_cancel,
+                                    &prebuffer_gen,
+                                    &mut prebuffer_join,
+                                    &staged,
+                                );
+                                awaiting_first_frame_after_resume = false;
+                                *pending_resume_t0_bg.lock() = None;
                                 current_presented_fps = 0.0;
                             } else if was_paused && !paused {
-                                let resume_t0 = Instant::now();
+                                if pending_resume_t0_bg.lock().is_none() {
+                                    *pending_resume_t0_bg.lock() = Some(Instant::now());
+                                }
+                                awaiting_first_frame_after_resume = true;
                                 if primary.is_none() {
+                                    last_resume_was_cold = true;
                                     if let Some(ref path) = cur_path.clone() {
                                         match open_decoder(&d3d, path) {
                                             Ok(dec) => {
@@ -1473,29 +1829,64 @@ impl RendererHandle {
                                                 unloaded = false;
                                                 if let Some(ref pdec) = primary {
                                                     decode_calls += 1;
-                                                    if read_one_slot(&d3d, pdec, &mut current_slot)
-                                                        .is_ok()
-                                                    {
+                                                    let dt0 = Instant::now();
+                                                    let rr = read_one_slot(
+                                                        &d3d,
+                                                        pdec,
+                                                        &mut current_slot,
+                                                    );
+                                                    let d_ms = dt0.elapsed().as_secs_f64() * 1000.0;
+                                                    decode_sum_ms += d_ms;
+                                                    if d_ms > decode_max_ms {
+                                                        decode_max_ms = d_ms;
+                                                    }
+                                                    if rr.is_ok() {
                                                         if let Some(ref s) = current_slot {
                                                             cur_pos_sec = s.pts_sec;
-                                                            draw_and_present(&d3d, s, fit_mode);
-                                                            present_calls += 1;
-                                                            total_frames += 1;
-                                                            frozen_still = None;
-                                                            last_resume_ms =
-                                                                resume_t0.elapsed().as_secs_f64()
-                                                                    * 1000.0;
+                                                            let (outcome, lw_ms, p_ms) =
+                                                                draw_and_present(&d3d, s, fit_mode);
+                                                            let displayed = record_present(
+                                                                outcome,
+                                                                lw_ms,
+                                                                p_ms,
+                                                                &mut present_calls,
+                                                                &mut total_frames,
+                                                                &mut fps_window_frames,
+                                                                &mut failed_presents,
+                                                                &mut missed_presents,
+                                                                &mut lock_wait_sum_ms,
+                                                                &mut lock_wait_max_ms,
+                                                                &mut present_sum_ms,
+                                                                &mut present_count_timed,
+                                                                &mut present_max_ms,
+                                                                &mut last_present_hr,
+                                                                &mut last_present_instant,
+                                                                false,
+                                                            );
+                                                            if displayed {
+                                                                frozen_still = None;
+                                                                finish_resume_timer(
+                                                                    &mut awaiting_first_frame_after_resume,
+                                                                    &mut last_resume_ms,
+                                                                    &mut resume_max_ms,
+                                                                    &mut time_to_first_frame_ms,
+                                                                    &mut resume_count,
+                                                                    &pending_resume_t0_bg,
+                                                                );
+                                                            }
                                                         }
                                                     }
                                                 }
                                             }
                                             Err(e) => {
                                                 last_error = Some(e);
+                                                awaiting_first_frame_after_resume = false;
+                                                *pending_resume_t0_bg.lock() = None;
                                             }
                                         }
                                     }
                                 } else {
-                                    last_resume_ms = resume_t0.elapsed().as_secs_f64() * 1000.0;
+                                    last_resume_was_cold = false;
                                 }
                                 loop_origin_instant = Instant::now();
                                 loop_origin_pts = cur_pos_sec;
@@ -1504,12 +1895,17 @@ impl RendererHandle {
                                 last_present_instant = Some(Instant::now());
                                 if primary.is_some() && !prebuffer_started {
                                     if let Some(ref path) = cur_path {
+                                        let my_gen =
+                                            prebuffer_gen.fetch_add(1, Ordering::AcqRel) + 1;
                                         staged_cancel = Arc::new(AtomicBool::new(false));
                                         prebuffer_join = Some(spawn_prebuffer_worker(
                                             Arc::clone(&d3d),
                                             path.clone(),
                                             trim_start,
                                             Arc::clone(&staged_cancel),
+                                            Arc::clone(&prebuffer_gen),
+                                            my_gen,
+                                            Arc::clone(&prebuffer_stale_dropped),
                                             Arc::clone(&staged),
                                         ));
                                         prebuffer_started = true;
@@ -1517,9 +1913,17 @@ impl RendererHandle {
                                 }
                             }
                         }
-                        RenderCmd::Resize { width: nw, height: nh } => {
+                        RenderCmd::Resize {
+                            width: nw,
+                            height: nh,
+                        } => {
                             if nw > 0 && nh > 0 && (nw != d3d.width || nh != d3d.height) {
-                                stop_prebuffer(&staged_cancel, &mut prebuffer_join, &staged);
+                                stop_prebuffer(
+                                    &staged_cancel,
+                                    &prebuffer_gen,
+                                    &mut prebuffer_join,
+                                    &staged,
+                                );
                                 prebuffer_started = false;
                                 if let Ok(fresh) = create_d3d_context(hwnd, nw, nh) {
                                     primary = None;
@@ -1542,20 +1946,44 @@ impl RendererHandle {
                                                         .is_ok()
                                                     {
                                                         if let Some(ref s) = current_slot {
-                                                            draw_and_present(&d3d, s, fit_mode);
-                                                            present_calls += 1;
+                                                            let (outcome, lw_ms, p_ms) =
+                                                                draw_and_present(&d3d, s, fit_mode);
+                                                            let _ = record_present(
+                                                                outcome,
+                                                                lw_ms,
+                                                                p_ms,
+                                                                &mut present_calls,
+                                                                &mut total_frames,
+                                                                &mut fps_window_frames,
+                                                                &mut failed_presents,
+                                                                &mut missed_presents,
+                                                                &mut lock_wait_sum_ms,
+                                                                &mut lock_wait_max_ms,
+                                                                &mut present_sum_ms,
+                                                                &mut present_count_timed,
+                                                                &mut present_max_ms,
+                                                                &mut last_present_hr,
+                                                                &mut last_present_instant,
+                                                                false,
+                                                            );
                                                             loop_origin_instant = Instant::now();
                                                             loop_origin_pts = s.pts_sec;
                                                         }
                                                     }
                                                 }
                                                 unloaded = false;
+                                                let my_gen =
+                                                    prebuffer_gen.fetch_add(1, Ordering::AcqRel)
+                                                        + 1;
                                                 staged_cancel = Arc::new(AtomicBool::new(false));
                                                 prebuffer_join = Some(spawn_prebuffer_worker(
                                                     Arc::clone(&d3d),
                                                     p.clone(),
                                                     trim_start,
                                                     Arc::clone(&staged_cancel),
+                                                    Arc::clone(&prebuffer_gen),
+                                                    my_gen,
+                                                    Arc::clone(&prebuffer_stale_dropped),
                                                     Arc::clone(&staged),
                                                 ));
                                                 prebuffer_started = true;
@@ -1568,12 +1996,19 @@ impl RendererHandle {
                             }
                         }
                         RenderCmd::Stop => {
-                            stop_prebuffer(&staged_cancel, &mut prebuffer_join, &staged);
+                            stop_prebuffer(
+                                &staged_cancel,
+                                &prebuffer_gen,
+                                &mut prebuffer_join,
+                                &staged,
+                            );
                             primary = None;
                             current_slot = None;
                             frozen_still = None;
                             unloaded = false;
                             prebuffer_started = false;
+                            awaiting_first_frame_after_resume = false;
+                            *pending_resume_t0_bg.lock() = None;
                             cur_path = None;
                             paused = false;
                             pause_reason = None;
@@ -1631,6 +2066,24 @@ impl RendererHandle {
                     present_calls,
                     renderer_ticks,
                     dropped_frames,
+                    failed_presents,
+                    missed_presents,
+                    steady_overruns,
+                    decode_sum_ms,
+                    decode_max_ms,
+                    lock_wait_sum_ms,
+                    lock_wait_max_ms,
+                    present_sum_ms,
+                    present_count_timed,
+                    present_max_ms,
+                    loop_boundary_sum_ms,
+                    loop_boundary_max_ms,
+                    last_resume_ms,
+                    resume_max_ms,
+                    resume_count,
+                    time_to_first_frame_ms,
+                    last_resume_was_cold,
+                    &last_present_hr,
                     loop_count,
                     last_loop_gap_ms,
                     worst_loop_gap_ms,
@@ -1638,11 +2091,17 @@ impl RendererHandle {
                 );
 
                 // Decode next frame from primary decoder.
+                let decode_t0 = Instant::now();
                 decode_calls += 1;
                 let read_res = {
                     let pdec = primary.as_ref().unwrap();
                     read_one_slot(&d3d, pdec, &mut current_slot)
                 };
+                let decode_ms = decode_t0.elapsed().as_secs_f64() * 1000.0;
+                decode_sum_ms += decode_ms;
+                if decode_ms > decode_max_ms {
+                    decode_max_ms = decode_ms;
+                }
 
                 let hit_trim_end = match (trim_end, current_slot.as_ref()) {
                     (Some(end), Some(s)) => s.pts_sec >= end,
@@ -1650,6 +2109,7 @@ impl RendererHandle {
                 };
 
                 if read_res == Err(LW_ERR_EOF) || hit_trim_end {
+                    let loop_t0 = Instant::now();
                     let mut swapped = false;
                     let pre = staged.lock().take();
                     if let Some(st) = pre {
@@ -1661,39 +2121,99 @@ impl RendererHandle {
                             let _ = lw_ff_seek(pdec.ptr, trim_start);
                         }
                         decode_calls += 1;
-                        if read_one_slot(&d3d, pdec, &mut current_slot).is_ok() {
+                        let dt0 = Instant::now();
+                        let rr = read_one_slot(&d3d, pdec, &mut current_slot);
+                        let d_ms = dt0.elapsed().as_secs_f64() * 1000.0;
+                        decode_sum_ms += d_ms;
+                        if d_ms > decode_max_ms {
+                            decode_max_ms = d_ms;
+                        }
+                        if rr.is_ok() {
                             swapped = true;
                         }
                     }
 
                     if swapped {
+                        let prev_present = last_present_instant;
                         if let Some(ref s) = current_slot {
-                            draw_and_present(&d3d, s, fit_mode);
-                            present_calls += 1;
-                            let now = Instant::now();
-                            if let Some(prev) = last_present_instant {
-                                let gap_ms = now.duration_since(prev).as_secs_f64() * 1000.0;
-                                last_loop_gap_ms = gap_ms;
-                                if gap_ms > worst_loop_gap_ms {
-                                    worst_loop_gap_ms = gap_ms;
+                            // Pace the loop-boundary frame cleanly onto the source cadence so we
+                            // never slam two back-to-back Present() calls into the flip queue.
+                            let frame_period = Duration::from_secs_f64(
+                                (1.0 / source_fps.max(1.0)).clamp(0.004, 0.25),
+                            );
+                            if let Some(prev) = prev_present {
+                                let target = prev + frame_period;
+                                let now_pre = Instant::now();
+                                if target > now_pre {
+                                    high_res_wait(timer, target.duration_since(now_pre));
                                 }
                             }
-                            last_present_instant = Some(now);
+                            let present_t0 = Instant::now();
+                            let (outcome, lw_ms, p_ms) = draw_and_present(&d3d, s, fit_mode);
+                            let displayed = record_present(
+                                outcome,
+                                lw_ms,
+                                p_ms,
+                                &mut present_calls,
+                                &mut total_frames,
+                                &mut fps_window_frames,
+                                &mut failed_presents,
+                                &mut missed_presents,
+                                &mut lock_wait_sum_ms,
+                                &mut lock_wait_max_ms,
+                                &mut present_sum_ms,
+                                &mut present_count_timed,
+                                &mut present_max_ms,
+                                &mut last_present_hr,
+                                &mut last_present_instant,
+                                true,
+                            );
+                            let now = Instant::now();
+                            if displayed {
+                                finish_resume_timer(
+                                    &mut awaiting_first_frame_after_resume,
+                                    &mut last_resume_ms,
+                                    &mut resume_max_ms,
+                                    &mut time_to_first_frame_ms,
+                                    &mut resume_count,
+                                    &pending_resume_t0_bg,
+                                );
+                                if let Some(prev) = prev_present {
+                                    let gap_ms = now.duration_since(prev).as_secs_f64() * 1000.0;
+                                    last_loop_gap_ms = gap_ms;
+                                    if gap_ms > worst_loop_gap_ms {
+                                        worst_loop_gap_ms = gap_ms;
+                                    }
+                                }
+                            }
+                            let lb_ms = present_t0.elapsed().as_secs_f64() * 1000.0
+                                + loop_t0.elapsed().as_secs_f64() * 0.0;
+                            loop_boundary_sum_ms += lb_ms;
+                            if lb_ms > loop_boundary_max_ms {
+                                loop_boundary_max_ms = lb_ms;
+                            }
                             loop_count += 1;
-                            total_frames += 1;
-                            fps_window_frames += 1;
                             loop_origin_pts = s.pts_sec;
                             cur_pos_sec = s.pts_sec;
                             loop_origin_instant = now;
                         }
                         if let Some(ref p) = cur_path {
-                            stop_prebuffer(&staged_cancel, &mut prebuffer_join, &staged);
+                            stop_prebuffer(
+                                &staged_cancel,
+                                &prebuffer_gen,
+                                &mut prebuffer_join,
+                                &staged,
+                            );
+                            let my_gen = prebuffer_gen.fetch_add(1, Ordering::AcqRel) + 1;
                             staged_cancel = Arc::new(AtomicBool::new(false));
                             prebuffer_join = Some(spawn_prebuffer_worker(
                                 Arc::clone(&d3d),
                                 p.clone(),
                                 trim_start,
                                 Arc::clone(&staged_cancel),
+                                Arc::clone(&prebuffer_gen),
+                                my_gen,
+                                Arc::clone(&prebuffer_stale_dropped),
                                 Arc::clone(&staged),
                             ));
                             prebuffer_started = true;
@@ -1742,21 +2262,57 @@ impl RendererHandle {
                         }
                     }
 
-                    draw_and_present(&d3d, s, fit_mode);
-                    present_calls += 1;
-                    last_present_instant = Some(Instant::now());
-                    total_frames += 1;
-                    fps_window_frames += 1;
+                    let (outcome, lw_ms, p_ms) = draw_and_present(&d3d, s, fit_mode);
+                    let displayed = record_present(
+                        outcome,
+                        lw_ms,
+                        p_ms,
+                        &mut present_calls,
+                        &mut total_frames,
+                        &mut fps_window_frames,
+                        &mut failed_presents,
+                        &mut missed_presents,
+                        &mut lock_wait_sum_ms,
+                        &mut lock_wait_max_ms,
+                        &mut present_sum_ms,
+                        &mut present_count_timed,
+                        &mut present_max_ms,
+                        &mut last_present_hr,
+                        &mut last_present_instant,
+                        true,
+                    );
+                    if decode_ms + p_ms > frame_period.as_secs_f64() * 1500.0 {
+                        steady_overruns += 1;
+                    }
+                    if displayed {
+                        finish_resume_timer(
+                            &mut awaiting_first_frame_after_resume,
+                            &mut last_resume_ms,
+                            &mut resume_max_ms,
+                            &mut time_to_first_frame_ms,
+                            &mut resume_count,
+                            &pending_resume_t0_bg,
+                        );
+                    }
 
                     if !prebuffer_started {
                         if let Some(ref p) = cur_path {
-                            stop_prebuffer(&staged_cancel, &mut prebuffer_join, &staged);
+                            stop_prebuffer(
+                                &staged_cancel,
+                                &prebuffer_gen,
+                                &mut prebuffer_join,
+                                &staged,
+                            );
+                            let my_gen = prebuffer_gen.fetch_add(1, Ordering::AcqRel) + 1;
                             staged_cancel = Arc::new(AtomicBool::new(false));
                             prebuffer_join = Some(spawn_prebuffer_worker(
                                 Arc::clone(&d3d),
                                 p.clone(),
                                 trim_start,
                                 Arc::clone(&staged_cancel),
+                                Arc::clone(&prebuffer_gen),
+                                my_gen,
+                                Arc::clone(&prebuffer_stale_dropped),
                                 Arc::clone(&staged),
                             ));
                             prebuffer_started = true;
@@ -1765,7 +2321,12 @@ impl RendererHandle {
                 }
             }
 
-            stop_prebuffer(&staged_cancel, &mut prebuffer_join, &staged);
+            stop_prebuffer(
+                &staged_cancel,
+                &prebuffer_gen,
+                &mut prebuffer_join,
+                &staged,
+            );
             drop(primary);
             drop(current_slot);
             drop(frozen_still);
@@ -1783,6 +2344,7 @@ impl RendererHandle {
             Ok(Ok(())) => Ok(Self {
                 queue,
                 metrics,
+                pending_resume_t0,
                 join: Some(join),
             }),
             Ok(Err(e)) => Err(e),
@@ -1793,11 +2355,15 @@ impl RendererHandle {
     pub fn send(&self, cmd: RenderCmd) {
         if let RenderCmd::SetPaused(p, ref reason) = cmd {
             let mut m = self.metrics.lock();
+            let was_paused = m.paused;
             m.paused = p;
             m.pause_reason = if p { reason.clone() } else { None };
             if p {
                 m.playing = false;
                 m.presented_fps = 0.0;
+                *self.pending_resume_t0.lock() = None;
+            } else if was_paused {
+                *self.pending_resume_t0.lock() = Some(Instant::now());
             }
         }
         self.queue.push(cmd);

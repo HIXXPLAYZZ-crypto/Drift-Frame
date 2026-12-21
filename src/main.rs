@@ -13,11 +13,13 @@ mod thumbnails;
 mod tray;
 
 use parking_lot::Mutex;
+use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::thread;
+use std::time::Instant;
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
@@ -60,7 +62,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_OVERLAPPED, WS_POPUP, WS_SYSMENU,
 };
 
-use api::{ApiAction, ApiBackend, ApiServer, StatusSnapshot};
+use api::{ApiAction, ApiBackend, ApiServer, ForegroundTransition, StatusSnapshot};
 use config::{
     load_config, load_or_create_api_token, save_config, AppConfig, FitMode, RecentItem,
 };
@@ -69,7 +71,7 @@ use desktop::{
     attach_wallpaper_window, refresh_wallpaper_bounds, restore_normal_desktop, DesktopAttachInfo,
 };
 use foreground::{
-    classify_foreground_window, is_fullscreen_foreground, ForegroundMonitor, ForegroundState,
+    classify_foreground_detailed, is_fullscreen_foreground, ForegroundMonitor, ForegroundState,
     WM_FOREGROUND_CHANGED,
 };
 use launch_anim::{
@@ -92,10 +94,15 @@ const WM_PREVIEW_FRAME: u32 = WM_APP + 22;
 const TIMER_UI_REFRESH_ID: usize = 1;
 const TIMER_RECOVER_ID: usize = 2;
 const TIMER_MEM_RELEASE_ID: usize = 4;
+const TIMER_FG_RECHECK_ID: usize = 5;
 const MEM_RELEASE_DELAY_MS: u32 = 10_000;
+const FG_RECHECK_DELAYS_MS: [u32; 4] = [80, 120, 180, 250];
+const MAX_FG_TRANSITIONS: usize = 32;
 const MAX_THUMB_CACHE: usize = 24;
 const WM_ARM_MEM_RELEASE: u32 = WM_APP + 26;
 const WM_CANCEL_MEM_RELEASE: u32 = WM_APP + 27;
+const WM_ARM_FG_RECHECK: u32 = WM_APP + 28;
+const WM_CANCEL_FG_RECHECK: u32 = WM_APP + 29;
 
 const PBT_APMSUSPEND: usize = 0x0004;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
@@ -227,6 +234,10 @@ struct SharedState {
     api_bind: String,
     recovery_attempts: u32,
     launch_anim: LaunchAnimationStatus,
+    start_instant: Instant,
+    fg_recheck_attempt: u8,
+    fg_recheck_active: bool,
+    fg_transitions: VecDeque<ForegroundTransition>,
 }
 
 struct AppCore {
@@ -286,6 +297,9 @@ impl AppCore {
 
         if !hwnd.0.is_null() {
             unsafe {
+                if is_locked || matches!(reason.as_deref(), Some("manual")) {
+                    let _ = PostMessageW(hwnd, WM_CANCEL_FG_RECHECK, WPARAM(0), LPARAM(0));
+                }
                 if !paused || is_locked || is_fullscreen {
                     // Cancel any pending 10 s out-of-focus timer on desktop return or immediate unload.
                     let _ = PostMessageW(hwnd, WM_CANCEL_MEM_RELEASE, WPARAM(0), LPARAM(0));
@@ -304,22 +318,95 @@ impl AppCore {
     }
 
     fn refresh_foreground_state(&self) {
+        self.refresh_foreground_state_with_attempt(0);
+    }
+
+    fn refresh_foreground_state_with_attempt(&self, recheck_attempt: u8) {
         let ui = HWND(*self.ui_hwnd.lock() as *mut _);
-        let new_fg = classify_foreground_window(ui);
-        let changed = {
+        let cl = classify_foreground_detailed(ui);
+        let new_fg = cl.state.clone();
+        let (changed, skip_recheck, pause_reason) = {
             let mut st = self.state.lock();
-            if st.fg_state != new_fg {
-                st.fg_state = new_fg;
-                true
-            } else {
-                false
+            let changed = st.fg_state != new_fg;
+            if changed {
+                st.fg_state = new_fg.clone();
             }
+            let skip_recheck = st.manual_paused
+                || (st.config.pause_on_lock_or_sleep && st.locked_or_sleeping)
+                || !st.config.pause_when_app_in_front;
+            let pr = if st.config.pause_on_lock_or_sleep && st.locked_or_sleeping {
+                Some("session_locked_or_asleep".to_string())
+            } else if st.manual_paused {
+                Some("manual".to_string())
+            } else if st.config.pause_when_app_in_front {
+                match &new_fg {
+                    ForegroundState::Desktop => None,
+                    ForegroundState::DriftframeUi => Some("driftframe_in_front".to_string()),
+                    ForegroundState::AppInFront(c) => Some(format!("app_in_front:{c}")),
+                }
+            } else {
+                None
+            };
+            let decision = match &new_fg {
+                ForegroundState::Desktop => "desktop".to_string(),
+                ForegroundState::DriftframeUi => "driftframe_ui".to_string(),
+                ForegroundState::AppInFront(c) => format!("app_in_front:{c}"),
+            };
+            if changed || cl.transient || recheck_attempt > 0 {
+                while st.fg_transitions.len() >= MAX_FG_TRANSITIONS {
+                    st.fg_transitions.pop_front();
+                }
+                let t_ms = st.start_instant.elapsed().as_millis() as u64;
+                st.fg_transitions.push_back(ForegroundTransition {
+                    t_ms,
+                    fg_hwnd: format!("0x{:X}", cl.fg_hwnd),
+                    fg_class: cl.fg_class.clone(),
+                    cloaked: cl.cloaked,
+                    visible: cl.visible,
+                    transient: cl.transient,
+                    used_zorder_fallback: cl.used_zorder_fallback,
+                    recheck_attempt,
+                    decision,
+                    pause_reason: pr.clone(),
+                });
+            }
+            (changed, skip_recheck, pr)
         };
+        let _ = pause_reason;
+
         if changed {
             self.apply_pause_state();
             if !ui.0.is_null() {
                 unsafe {
                     let _ = PostMessageW(ui, WM_API_SYNC, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+
+        if !ui.0.is_null() {
+            let max_tries = FG_RECHECK_DELAYS_MS.len() as u8;
+            if cl.transient && !skip_recheck && recheck_attempt < max_tries {
+                {
+                    let mut st = self.state.lock();
+                    st.fg_recheck_attempt = recheck_attempt;
+                    st.fg_recheck_active = true;
+                }
+                unsafe {
+                    let _ = PostMessageW(
+                        ui,
+                        WM_ARM_FG_RECHECK,
+                        WPARAM(recheck_attempt as usize),
+                        LPARAM(0),
+                    );
+                }
+            } else {
+                {
+                    let mut st = self.state.lock();
+                    st.fg_recheck_attempt = 0;
+                    st.fg_recheck_active = false;
+                }
+                unsafe {
+                    let _ = PostMessageW(ui, WM_CANCEL_FG_RECHECK, WPARAM(0), LPARAM(0));
                 }
             }
         }
@@ -495,6 +582,8 @@ impl AppCore {
             memory_mb: process_memory_mb(),
             private_memory_mb: process_private_memory_mb(),
             launch_animation: st.launch_anim.clone(),
+            fg_recheck_active: st.fg_recheck_active,
+            fg_transitions: st.fg_transitions.iter().cloned().collect(),
         }
     }
 
@@ -2322,6 +2411,16 @@ unsafe extern "system" fn ui_wndproc(
             let _ = KillTimer(hwnd, TIMER_MEM_RELEASE_ID);
             LRESULT(0)
         }
+        WM_ARM_FG_RECHECK => {
+            let idx = (wparam.0).min(FG_RECHECK_DELAYS_MS.len() - 1);
+            let delay = FG_RECHECK_DELAYS_MS[idx];
+            SetTimer(hwnd, TIMER_FG_RECHECK_ID, delay, None);
+            LRESULT(0)
+        }
+        WM_CANCEL_FG_RECHECK => {
+            let _ = KillTimer(hwnd, TIMER_FG_RECHECK_ID);
+            LRESULT(0)
+        }
         WM_SHOW_UI => {
             let _ = ShowWindow(hwnd, SW_RESTORE);
             let _ = SetForegroundWindow(hwnd);
@@ -2425,6 +2524,27 @@ unsafe extern "system" fn ui_wndproc(
                     if let Some(ref r) = *ui.core.renderer.lock() {
                         r.send(RenderCmd::ReleaseMemory("out_of_focus_10s".to_string()));
                     }
+                }
+            } else if wparam.0 == TIMER_FG_RECHECK_ID {
+                // Short, capped one-shot transition recheck — never continuous polling.
+                let _ = KillTimer(hwnd, TIMER_FG_RECHECK_ID);
+                let next_attempt = {
+                    let st = ui.core.state.lock();
+                    if st.manual_paused
+                        || (st.config.pause_on_lock_or_sleep && st.locked_or_sleeping)
+                        || !st.config.pause_when_app_in_front
+                    {
+                        None
+                    } else {
+                        Some(st.fg_recheck_attempt.saturating_add(1))
+                    }
+                };
+                if let Some(att) = next_attempt {
+                    ui.core.refresh_foreground_state_with_attempt(att);
+                } else {
+                    let mut st = ui.core.state.lock();
+                    st.fg_recheck_active = false;
+                    st.fg_recheck_attempt = 0;
                 }
             } else if wparam.0 == TIMER_LAUNCH_ANIM_ID {
                 let needs_paint = ui.launch_animator.on_tick(hwnd);
@@ -2571,6 +2691,7 @@ unsafe extern "system" fn ui_wndproc(
             let _ = KillTimer(hwnd, TIMER_UI_REFRESH_ID);
             let _ = KillTimer(hwnd, TIMER_RECOVER_ID);
             let _ = KillTimer(hwnd, TIMER_MEM_RELEASE_ID);
+            let _ = KillTimer(hwnd, TIMER_FG_RECHECK_ID);
             let _ = WTSUnRegisterSessionNotification(hwnd);
             remove_tray_icon(hwnd);
             ui.core.converter.cancel();
@@ -2789,6 +2910,10 @@ fn main() {
                 api_bind: format!("127.0.0.1:{api_port}"),
                 recovery_attempts: 0,
                 launch_anim: LaunchAnimationStatus::default(),
+                start_instant: Instant::now(),
+                fg_recheck_attempt: 0,
+                fg_recheck_active: false,
+                fg_transitions: VecDeque::new(),
             }),
             renderer: Mutex::new(None),
             converter: Arc::new(ConverterHandle::new()),

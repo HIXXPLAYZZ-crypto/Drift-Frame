@@ -30,6 +30,20 @@ const MAX_HEADER_BYTES: usize = 8192;
 const MAX_BODY_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize)]
+pub struct ForegroundTransition {
+    pub t_ms: u64,
+    pub fg_hwnd: String,
+    pub fg_class: String,
+    pub cloaked: u32,
+    pub visible: bool,
+    pub transient: bool,
+    pub used_zorder_fallback: bool,
+    pub recheck_attempt: u8,
+    pub decision: String,
+    pub pause_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct StatusSnapshot {
     pub app: &'static str,
     pub version: &'static str,
@@ -46,6 +60,8 @@ pub struct StatusSnapshot {
     pub memory_mb: f64,
     pub private_memory_mb: f64,
     pub launch_animation: LaunchAnimationStatus,
+    pub fg_recheck_active: bool,
+    pub fg_transitions: Vec<ForegroundTransition>,
 }
 
 pub enum ApiAction {

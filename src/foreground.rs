@@ -6,14 +6,16 @@
 //! `WM_FOREGROUND_CHANGED`.
 
 use std::sync::atomic::{AtomicIsize, Ordering};
-use windows::core::w;
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, FindWindowW, GetAncestor, GetForegroundWindow, GetParent, PostMessageW,
-    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, GA_ROOT, WINEVENT_OUTOFCONTEXT, WM_APP,
+    FindWindowExW, FindWindowW, GetAncestor, GetForegroundWindow, GetParent, GetTopWindow,
+    GetWindow, GetWindowLongW, GetWindowRect, IsIconic, IsWindowVisible, PostMessageW,
+    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, GA_ROOT, GWL_EXSTYLE, GW_HWNDNEXT,
+    WINEVENT_OUTOFCONTEXT, WM_APP, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
-use windows::core::PCWSTR;
 
 use crate::desktop::get_window_class;
 
@@ -29,6 +31,17 @@ pub enum ForegroundState {
     DriftframeUi,
     /// Any other regular app, File Explorer window, Alt+Tab switcher, etc.
     AppInFront(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct ForegroundClassification {
+    pub state: ForegroundState,
+    pub fg_hwnd: isize,
+    pub fg_class: String,
+    pub cloaked: u32,
+    pub visible: bool,
+    pub transient: bool,
+    pub used_zorder_fallback: bool,
 }
 
 unsafe extern "system" fn win_event_cb(
@@ -125,79 +138,257 @@ fn is_desktop_workerw(hwnd: HWND) -> bool {
     }
 }
 
-/// Classifies the current Windows foreground window using pure class/hierarchy inspection.
-/// Never scans the window list continuously.
-pub fn classify_foreground_window(own_ui_hwnd: HWND) -> ForegroundState {
+fn get_window_cloaked(hwnd: HWND) -> u32 {
     unsafe {
-        let fg = GetForegroundWindow();
-        if fg.0.is_null() {
-            // Transient null foreground (e.g., during Alt+Tab switch or lock transition).
-            return ForegroundState::AppInFront("transition".to_string());
-        }
-        if fg == own_ui_hwnd {
-            return ForegroundState::DriftframeUi;
-        }
-        let root = GetAncestor(fg, GA_ROOT);
-        if !own_ui_hwnd.0.is_null() && root == own_ui_hwnd {
-            return ForegroundState::DriftframeUi;
-        }
-
-        let cls = get_window_class(fg);
-        let root_cls = if !root.0.is_null() && root != fg {
-            get_window_class(root)
+        let mut cloaked: u32 = 0;
+        let hr = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut _ as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        );
+        if hr.is_ok() {
+            cloaked
         } else {
-            cls.clone()
-        };
-
-        if matches!(
-            cls.as_str(),
-            "Progman" | "SHELLDLL_DefView" | "SysListView32"
-        ) {
-            if cls == "SysListView32" {
-                let p = GetParent(fg).unwrap_or_default();
-                let pc = get_window_class(p);
-                if pc == "SHELLDLL_DefView" {
-                    return ForegroundState::Desktop;
-                }
-            } else {
-                return ForegroundState::Desktop;
-            }
+            0
         }
-        if cls == "WorkerW" && is_desktop_workerw(fg) {
-            return ForegroundState::Desktop;
-        }
-        if matches!(root_cls.as_str(), "Progman" | "SHELLDLL_DefView") {
-            return ForegroundState::Desktop;
-        }
-        if root_cls == "WorkerW" && is_desktop_workerw(root) {
-            return ForegroundState::Desktop;
-        }
-
-        // Everything else — including File Explorer (CabinetWClass), taskbar popups,
-        // Alt+Tab switcher, small non-maximized windows, and maximized apps — pauses playback.
-        let label = if !root_cls.is_empty() {
-            root_cls
-        } else if !cls.is_empty() {
-            cls
-        } else {
-            "window".to_string()
-        };
-        ForegroundState::AppInFront(label)
     }
 }
 
+fn is_transient_shell_class(cls: &str) -> bool {
+    matches!(
+        cls,
+        "ForegroundStaging"
+            | "XamlExplorerHostIslandWindow"
+            | "MultitaskingViewFrame"
+            | "TaskListThumbnailWnd"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "NotifyIconOverflowWindow"
+            | "DV2ControlHost"
+            | "TopLevelWindowForOverflowXamlIsland"
+            | "EdgeUiInputTopWndClass"
+            | "EdgeUiInputWndClass"
+    )
+}
+
+fn is_desktop_class(hwnd: HWND, cls: &str) -> bool {
+    unsafe {
+        if matches!(cls, "Progman" | "SHELLDLL_DefView") {
+            return true;
+        }
+        if cls == "SysListView32" {
+            let p = GetParent(hwnd).unwrap_or_default();
+            if get_window_class(p) == "SHELLDLL_DefView" {
+                return true;
+            }
+        }
+        if cls == "WorkerW" && is_desktop_workerw(hwnd) {
+            return true;
+        }
+        false
+    }
+}
+
+/// Single event-triggered Z-order pass used ONLY when the foreground window is null,
+/// invisible, DWM-cloaked (e.g. Windows 11 notification CoreWindow after closing the last
+/// app with X), or a transient shell surface. Never called continuously.
+fn find_top_visible_surface(own_ui_hwnd: HWND) -> ForegroundState {
+    unsafe {
+        let mut cur = match GetTopWindow(None) {
+            Ok(h) => h,
+            Err(_) => return ForegroundState::Desktop,
+        };
+        let mut steps = 0usize;
+        while !cur.0.is_null() && steps < 512 {
+            steps += 1;
+            let next = GetWindow(cur, GW_HWNDNEXT).unwrap_or_default();
+
+            if !IsWindowVisible(cur).as_bool() || IsIconic(cur).as_bool() {
+                cur = next;
+                continue;
+            }
+            if get_window_cloaked(cur) != 0 {
+                cur = next;
+                continue;
+            }
+
+            if !own_ui_hwnd.0.is_null() && cur == own_ui_hwnd {
+                return ForegroundState::DriftframeUi;
+            }
+
+            let cls = get_window_class(cur);
+            if cls == "DriftframeSurfaceWnd" {
+                cur = next;
+                continue;
+            }
+            if is_desktop_class(cur, &cls) {
+                // Reached the desktop layer without hitting any visible app above it.
+                return ForegroundState::Desktop;
+            }
+            if is_transient_shell_class(&cls) {
+                cur = next;
+                continue;
+            }
+
+            let ex = GetWindowLongW(cur, GWL_EXSTYLE) as u32;
+            if (ex & WS_EX_TOOLWINDOW.0) != 0 {
+                cur = next;
+                continue;
+            }
+            if (ex & WS_EX_TRANSPARENT.0) != 0 && (ex & WS_EX_LAYERED.0) != 0 {
+                cur = next;
+                continue;
+            }
+
+            let mut wr = RECT::default();
+            if GetWindowRect(cur, &mut wr).is_err() {
+                cur = next;
+                continue;
+            }
+            let w = wr.right - wr.left;
+            let h = wr.bottom - wr.top;
+            if w < 64 || h < 64 {
+                cur = next;
+                continue;
+            }
+
+            // Found a real visible, uncloaked, non-shell top-level window above the desktop.
+            let label = if !cls.is_empty() {
+                cls
+            } else {
+                "window".to_string()
+            };
+            return ForegroundState::AppInFront(label);
+        }
+        ForegroundState::Desktop
+    }
+}
+
+/// Detailed foreground classifier invoked strictly on foreground/session events or
+/// a short, capped transition recheck.
+pub fn classify_foreground_detailed(own_ui_hwnd: HWND) -> ForegroundClassification {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            // Transient null foreground (e.g. closing last window, Alt+Tab, or lock transition).
+            let fallback = find_top_visible_surface(own_ui_hwnd);
+            return ForegroundClassification {
+                state: fallback,
+                fg_hwnd: 0,
+                fg_class: "null".to_string(),
+                cloaked: 0,
+                visible: false,
+                transient: true,
+                used_zorder_fallback: true,
+            };
+        }
+
+        let root = GetAncestor(fg, GA_ROOT);
+        let target = if !root.0.is_null() { root } else { fg };
+        let fg_cls = get_window_class(fg);
+        let root_cls = if target != fg {
+            get_window_class(target)
+        } else {
+            fg_cls.clone()
+        };
+        let label_cls = if !root_cls.is_empty() {
+            root_cls.clone()
+        } else {
+            fg_cls.clone()
+        };
+
+        if !own_ui_hwnd.0.is_null() && (fg == own_ui_hwnd || target == own_ui_hwnd) {
+            return ForegroundClassification {
+                state: ForegroundState::DriftframeUi,
+                fg_hwnd: target.0 as isize,
+                fg_class: label_cls,
+                cloaked: 0,
+                visible: true,
+                transient: false,
+                used_zorder_fallback: false,
+            };
+        }
+
+        let cloaked = get_window_cloaked(target).max(get_window_cloaked(fg));
+        let visible = IsWindowVisible(target).as_bool() && !IsIconic(target).as_bool();
+
+        if is_desktop_class(fg, &fg_cls) || is_desktop_class(target, &root_cls) {
+            return ForegroundClassification {
+                state: ForegroundState::Desktop,
+                fg_hwnd: target.0 as isize,
+                fg_class: label_cls,
+                cloaked,
+                visible,
+                transient: false,
+                used_zorder_fallback: false,
+            };
+        }
+
+        let is_shell_transient = is_transient_shell_class(&fg_cls)
+            || is_transient_shell_class(&root_cls);
+
+        let ex_style = GetWindowLongW(target, GWL_EXSTYLE) as u32;
+        let is_tool_window = (ex_style & WS_EX_TOOLWINDOW.0) != 0;
+        let mut wr = RECT::default();
+        let is_tiny_or_empty = if GetWindowRect(target, &mut wr).is_ok() {
+            (wr.right - wr.left) < 64 || (wr.bottom - wr.top) < 64
+        } else {
+            false
+        };
+
+        // Windows 11 quirk: closing the last foreground window with X often leaves
+        // GetForegroundWindow() pointing at ShellExperienceHost's Windows.UI.Core.CoreWindow
+        // ("New notification", 396x22) — sometimes cloaked (clk=2) and sometimes momentarily
+        // uncloaked (clk=0) — or a hidden/staging/tool window.
+        // Inspect the real visible Z-order stack once so we resume when the desktop
+        // is truly exposed, while staying paused if a real app is still visible behind it.
+        if cloaked != 0 || !visible || is_shell_transient || is_tool_window || is_tiny_or_empty {
+            let fallback = find_top_visible_surface(own_ui_hwnd);
+            return ForegroundClassification {
+                state: fallback,
+                fg_hwnd: target.0 as isize,
+                fg_class: label_cls,
+                cloaked,
+                visible,
+                transient: true,
+                used_zorder_fallback: true,
+            };
+        }
+
+        // Everything else — including File Explorer (CabinetWClass), small non-maximized
+        // windows, and maximized apps — pauses playback immediately.
+        let label = if !label_cls.is_empty() {
+            label_cls.clone()
+        } else {
+            "window".to_string()
+        };
+        ForegroundClassification {
+            state: ForegroundState::AppInFront(label),
+            fg_hwnd: target.0 as isize,
+            fg_class: label_cls,
+            cloaked,
+            visible,
+            transient: false,
+            used_zorder_fallback: false,
+        }
+    }
+}
+
+/// Convenience wrapper returning just the classified `ForegroundState`.
+#[allow(dead_code)]
+pub fn classify_foreground_window(own_ui_hwnd: HWND) -> ForegroundState {
+    classify_foreground_detailed(own_ui_hwnd).state
+}
+
 /// Event-driven check: returns true if the current foreground window is a non-shell,
-/// non-Driftframe visible window covering the full bounds of its monitor (fullscreen game,
-/// video player, or borderless fullscreen app). Never scans all windows continuously.
+/// non-Driftframe visible, uncloaked window covering the full bounds of its monitor
+/// (fullscreen game, video player, or borderless fullscreen app).
 pub fn is_fullscreen_foreground(own_ui_hwnd: HWND) -> bool {
-    use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongW, GetWindowRect, IsIconic, IsWindowVisible, GWL_EXSTYLE, GWL_STYLE,
-        WS_CAPTION, WS_EX_TOOLWINDOW, WS_MAXIMIZE,
-    };
+    use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, WS_CAPTION, WS_MAXIMIZE};
 
     unsafe {
         let fg = GetForegroundWindow();
@@ -212,20 +403,15 @@ pub fn is_fullscreen_foreground(own_ui_hwnd: HWND) -> bool {
         if !IsWindowVisible(target).as_bool() || IsIconic(target).as_bool() {
             return false;
         }
+        if get_window_cloaked(target) != 0 {
+            return false;
+        }
         let ex_style = GetWindowLongW(target, GWL_EXSTYLE) as u32;
         if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
             return false;
         }
         let cls = get_window_class(target);
-        if matches!(
-            cls.as_str(),
-            "Progman"
-                | "WorkerW"
-                | "SHELLDLL_DefView"
-                | "SysListView32"
-                | "Shell_TrayWnd"
-                | "Shell_SecondaryTrayWnd"
-        ) {
+        if is_desktop_class(target, &cls) || is_transient_shell_class(&cls) {
             return false;
         }
         let mut wr = RECT::default();
