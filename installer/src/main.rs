@@ -343,13 +343,16 @@ fn perform_uninstall() -> Result<(), String> {
     let dir = install_dir();
     if dir.exists() {
         // Schedule deletion of the install directory after this process exits.
-        let cmd = format!(
-            "ping -n 2 127.0.0.1 >nul & rmdir /s /q \"{}\"",
+        // Use raw_arg with outer quotes omitted so cmd.exe handles spaces cleanly.
+        use std::os::windows::process::CommandExt as _;
+        let raw = format!(
+            "/C \"ping -n 3 127.0.0.1 >nul & rmdir /s /q \"\"{}\"\"\"",
             dir.display()
         );
         let _ = Command::new("cmd.exe")
             .creation_flags(CREATE_NO_WINDOW)
-            .args(["/C", &cmd])
+            .current_dir(std::env::temp_dir())
+            .raw_arg(raw)
             .spawn();
     }
     Ok(())
