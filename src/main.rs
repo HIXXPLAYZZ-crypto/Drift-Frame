@@ -1894,7 +1894,11 @@ unsafe fn paint_settings(dc: HDC, ui: &mut UiState, w: i32, h: i32, pad: i32, to
     let rows = [
         (
             "Pause when an app is in front",
-            "Stops video decoding until you return to the desktop.",
+            if pause_app {
+                "Stops decoding until desktop returns (off = keep playing behind apps)."
+            } else {
+                "Off — keep playing behind apps (active playback mode)."
+            },
             pause_app,
             HitTarget::TogglePauseApp,
         ),
@@ -2487,8 +2491,11 @@ unsafe extern "system" fn ui_wndproc(
             let vk = wparam.0 as u32;
             let ctrl = (GetKeyState(0x11) as u16 & 0x8000) != 0;
             if vk == 0x1B {
-                // Esc hides window to tray & stops UI/animation timers immediately.
-                ui.preview_player.stop();
+                // Esc hides window to tray & drops UI-only caches/preview buffers immediately.
+                ui.preview_player.release();
+                ui.clear_thumb_bitmaps();
+                ui.hits.clear();
+                ui.hits.shrink_to_fit();
                 ui.launch_animator.stop(hwnd);
                 ui.core.state.lock().launch_anim = ui.launch_animator.status.clone();
                 let _ = KillTimer(hwnd, TIMER_UI_REFRESH_ID);
@@ -2671,8 +2678,12 @@ unsafe extern "system" fn ui_wndproc(
             LRESULT(0)
         }
         WM_CLOSE => {
-            // Hide to tray and stop UI/animation timers so controller stays completely idle.
-            ui.preview_player.stop();
+            // Hide to tray, stop UI/animation timers, and release UI-only thumbnail/preview
+            // caches immediately without affecting wallpaper playback.
+            ui.preview_player.release();
+            ui.clear_thumb_bitmaps();
+            ui.hits.clear();
+            ui.hits.shrink_to_fit();
             ui.launch_animator.stop(hwnd);
             ui.core.state.lock().launch_anim = ui.launch_animator.status.clone();
             let _ = KillTimer(hwnd, TIMER_UI_REFRESH_ID);

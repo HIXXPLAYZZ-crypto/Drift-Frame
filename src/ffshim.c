@@ -144,17 +144,28 @@ static enum AVPixelFormat select_d3d11_fmt(AVCodecContext *ctx, const enum AVPix
     return AV_PIX_FMT_NONE;
 }
 
-static AVFormatContext *open_local_input(const char *path, char *err_buf, int err_len) {
+static AVFormatContext *open_local_input_opts(
+    const char *path,
+    const char *probesize,
+    const char *analyzeduration,
+    int max_index_size,
+    char *err_buf,
+    int err_len
+) {
     AVFormatContext *fmt = avformat_alloc_context();
     if (!fmt) {
         copy_str(err_buf, err_len, "Out of memory allocating format context.");
         return NULL;
     }
+    if (max_index_size > 0) {
+        fmt->max_index_size = max_index_size;
+    }
     /* Restrict FFmpeg strictly to local files (no http/https/rtsp/concat/etc.). */
     AVDictionary *opts = NULL;
     av_dict_set(&opts, "protocol_whitelist", "file", 0);
-    av_dict_set(&opts, "probesize", "50000000", 0);
-    av_dict_set(&opts, "analyzeduration", "10000000", 0);
+    av_dict_set(&opts, "probesize", probesize, 0);
+    av_dict_set(&opts, "analyzeduration", analyzeduration, 0);
+    av_dict_set(&opts, "fflags", "+nobuffer", 0);
 
     int ret = avformat_open_input(&fmt, path, NULL, &opts);
     av_dict_free(&opts);
@@ -164,6 +175,16 @@ static AVFormatContext *open_local_input(const char *path, char *err_buf, int er
         return NULL;
     }
     return fmt;
+}
+
+static AVFormatContext *open_local_input(const char *path, char *err_buf, int err_len) {
+    /* Keep probe generous so odd containers/headers still identify accurately. */
+    return open_local_input_opts(path, "16000000", "5000000", 0, err_buf, err_len);
+}
+
+static AVFormatContext *open_local_playback_input(const char *path, char *err_buf, int err_len) {
+    /* Tight demux probe & index caps for active local playback (avformat already probed). */
+    return open_local_input_opts(path, "524288", "500000", 131072, err_buf, err_len);
 }
 
 const char *lw_ff_version_info(void) {
@@ -439,8 +460,8 @@ static int open_codec_ctx(
             if (av_hwdevice_ctx_init(hw_ref) == 0) {
                 ctx->hw_device_ctx = av_buffer_ref(hw_ref);
                 ctx->get_format = select_d3d11_fmt;
-                /* Extra surfaces improve pipelining for 4K60 HEVC/AV1/H.264 */
-                ctx->extra_hw_frames = 8;
+                /* Minimal extra surface above codec DPB for 4K60 pipelining without wasted VRAM/RAM. */
+                ctx->extra_hw_frames = 1;
             } else {
                 av_buffer_unref(&hw_ref);
                 hw_ref = NULL;
@@ -493,7 +514,7 @@ LwDecoder *lw_ff_open(
     }
     dec->target_pts_sec = -1.0;
 
-    dec->fmt = open_local_input(path, err_buf, err_len);
+    dec->fmt = open_local_playback_input(path, err_buf, err_len);
     if (!dec->fmt) {
         free(dec);
         return NULL;
@@ -512,6 +533,12 @@ LwDecoder *lw_ff_open(
         avformat_close_input(&dec->fmt);
         free(dec);
         return NULL;
+    }
+    /* Discard audio/subtitle/data streams so FFmpeg never buffers unused packets (wallpaper is muted). */
+    for (unsigned si = 0; si < dec->fmt->nb_streams; ++si) {
+        if ((int)si != vidx) {
+            dec->fmt->streams[si]->discard = AVDISCARD_ALL;
+        }
     }
     AVStream *st = dec->fmt->streams[vidx];
     if (stream_looks_encrypted(dec->fmt, st)) {

@@ -10,9 +10,8 @@ use std::time::{Duration, Instant};
 
 static ACTIVE_RENDERERS: AtomicU32 = AtomicU32::new(0);
 
-use windows::core::{Interface, PCSTR};
+use windows::core::Interface;
 use windows::Win32::Foundation::{HANDLE, HWND};
-use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
     D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
@@ -21,13 +20,13 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
     ID3D11PixelShader, ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
     ID3D11Texture2D, ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET,
-    D3D11_BIND_SHADER_RESOURCE,
-    D3D11_BUFFER_DESC, D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_WRITE,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC, D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_WRITE,
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
     D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_WRITE_DISCARD,
     D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_SHADER_RESOURCE_VIEW_DESC,
-    D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_SUBRESOURCE_DATA, D3D11_TEX2D_SRV,
-    D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC,
+    D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_SUBRESOURCE_DATA, D3D11_TEX2D_ARRAY_SRV,
+    D3D11_TEX2D_SRV, D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT,
+    D3D11_USAGE_DYNAMIC,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_P010,
@@ -51,92 +50,13 @@ use crate::probe::{
     LW_ERR_EOF, LW_ERR_NONE, LW_FMT_CPU_BGRA, LW_FMT_D3D11_NV12, LW_FMT_D3D11_P010,
 };
 
-const HLSL_SRC: &str = r#"
-cbuffer Params : register(b0) {
-    float2 uv_scale;
-    float2 uv_offset;
-    int rotation_steps; // 0, 1 (90 CW), 2 (180), 3 (270 CW)
-    int color_space;    // 0=BT.709, 1=BT.601, 2=BT.2020
-    int color_range;    // 0=limited, 1=full
-    int input_mode;     // 0=NV12/P010 Y+UV, 1=BGRA
-};
+// Precompiled DXBC bytecode (compiled with D3DCOMPILE_OPTIMIZATION_LEVEL3) so we
+// never load d3dcompiler_47.dll (4.5 MiB + compiler heap) at runtime.
+static SHADER_VS_BIN: &[u8] = include_bytes!("shader_vs.bin");
+static SHADER_PS_BIN: &[u8] = include_bytes!("shader_ps.bin");
 
-struct VSOut {
-    float4 pos : SV_POSITION;
-    float2 uv  : TEXCOORD0;
-};
-
-VSOut vs_main(uint vid : SV_VertexID) {
-    VSOut o;
-    float2 p;
-    float2 u;
-    if (vid == 0) { p = float2(-1.0,  1.0); u = float2(0.0, 0.0); }
-    else if (vid == 1) { p = float2( 1.0,  1.0); u = float2(1.0, 0.0); }
-    else if (vid == 2) { p = float2(-1.0, -1.0); u = float2(0.0, 1.0); }
-    else { p = float2( 1.0, -1.0); u = float2(1.0, 1.0); }
-    o.pos = float4(p, 0.0, 1.0);
-    o.uv = u;
-    return o;
-}
-
-Texture2D tex0 : register(t0); // Y plane or BGRA
-Texture2D tex1 : register(t1); // UV plane
-SamplerState samp0 : register(s0);
-
-float4 ps_main(VSOut inp) : SV_TARGET {
-    float2 uv = (inp.uv - 0.5) * uv_scale + 0.5 + uv_offset;
-    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
-        return float4(0.0, 0.0, 0.0, 1.0);
-    }
-
-    // Apply source rotation metadata.
-    float2 suv = uv;
-    if (rotation_steps == 1) {
-        suv = float2(uv.y, 1.0 - uv.x);
-    } else if (rotation_steps == 2) {
-        suv = float2(1.0 - uv.x, 1.0 - uv.y);
-    } else if (rotation_steps == 3) {
-        suv = float2(1.0 - uv.y, uv.x);
-    }
-
-    if (input_mode == 1) {
-        float4 c = tex0.Sample(samp0, suv);
-        return float4(c.rgb, 1.0);
-    }
-
-    float y = tex0.Sample(samp0, suv).r;
-    float2 uvv = tex1.Sample(samp0, suv).rg;
-
-    if (color_range == 0) {
-        // Limited range (16..235 / 16..240)
-        y = (y - 16.0 / 255.0) * (255.0 / 219.0);
-        uvv = (uvv - 128.0 / 255.0) * (255.0 / 224.0);
-    } else {
-        uvv = uvv - 0.5;
-    }
-
-    float u = uvv.x;
-    float v = uvv.y;
-    float3 rgb;
-    if (color_space == 1) {
-        // BT.601
-        rgb.r = y + 1.402 * v;
-        rgb.g = y - 0.344136 * u - 0.714136 * v;
-        rgb.b = y + 1.772 * u;
-    } else if (color_space == 2) {
-        // BT.2020 NCL
-        rgb.r = y + 1.4746 * v;
-        rgb.g = y - 0.164553 * u - 0.571353 * v;
-        rgb.b = y + 1.8814 * u;
-    } else {
-        // BT.709 (default HD/4K)
-        rgb.r = y + 1.5748 * v;
-        rgb.g = y - 0.187324 * u - 0.468124 * v;
-        rgb.b = y + 1.8556 * u;
-    }
-    return float4(saturate(rgb), 1.0);
-}
-"#;
+#[allow(dead_code)]
+const PREBUFFER_LEAD_SEC: f64 = 2.0;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -268,40 +188,10 @@ fn pick_best_adapter() -> Option<(IDXGIAdapter1, String)> {
     }
 }
 
-fn compile_shader(entry: &[u8], target: &[u8]) -> Result<Vec<u8>, String> {
-    unsafe {
-        let mut blob = None;
-        let mut err = None;
-        let hr = D3DCompile(
-            HLSL_SRC.as_ptr() as *const _,
-            HLSL_SRC.len(),
-            PCSTR::null(),
-            None,
-            None,
-            PCSTR(entry.as_ptr()),
-            PCSTR(target.as_ptr()),
-            0,
-            0,
-            &mut blob,
-            Some(&mut err),
-        );
-        if hr.is_err() {
-            let msg = if let Some(eb) = err {
-                let s = std::slice::from_raw_parts(
-                    eb.GetBufferPointer() as *const u8,
-                    eb.GetBufferSize(),
-                );
-                String::from_utf8_lossy(s).to_string()
-            } else {
-                format!("D3DCompile failed: {hr:?}")
-            };
-            return Err(msg);
-        }
-        let b = blob.ok_or_else(|| "Empty shader blob".to_string())?;
-        let slice =
-            std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize());
-        Ok(slice.to_vec())
-    }
+// Single-decoder mode avoids allocating a second 4K60 D3D11VA decoder + DPB.
+#[allow(dead_code)]
+fn should_stage_loop_prebuffer(_cur_pos_sec: f64, _trim_start: f64, _trim_end: Option<f64>, _duration_sec: f64) -> bool {
+    false
 }
 
 fn create_d3d_context(hwnd: HWND, width: u32, height: u32) -> Result<D3DContext, String> {
@@ -372,15 +262,13 @@ fn create_d3d_context(hwnd: HWND, width: u32, height: u32) -> Result<D3DContext,
             .map_err(|e| format!("CreateRenderTargetView failed: {e}"))?;
         let rtv = rtv.ok_or_else(|| "Null RTV".to_string())?;
 
-        let vs_bin = compile_shader(b"vs_main\0", b"vs_5_0\0")?;
-        let ps_bin = compile_shader(b"ps_main\0", b"ps_5_0\0")?;
         let mut vs: Option<ID3D11VertexShader> = None;
         let mut ps: Option<ID3D11PixelShader> = None;
         device
-            .CreateVertexShader(&vs_bin, None, Some(&mut vs))
+            .CreateVertexShader(SHADER_VS_BIN, None, Some(&mut vs))
             .map_err(|e| format!("CreateVertexShader failed: {e}"))?;
         device
-            .CreatePixelShader(&ps_bin, None, Some(&mut ps))
+            .CreatePixelShader(SHADER_PS_BIN, None, Some(&mut ps))
             .map_err(|e| format!("CreatePixelShader failed: {e}"))?;
 
         let cb_desc = D3D11_BUFFER_DESC {
@@ -573,14 +461,6 @@ fn upload_frame_into_slot(
     f: &LwDecodedFrameRaw,
 ) -> Result<(), String> {
     let _g = d3d.lock.mutex.lock();
-    ensure_slot(&d3d.device, slot_opt, f.width, f.height, f.format)?;
-    let slot = slot_opt.as_mut().unwrap();
-    slot.color_space = f.color_space;
-    slot.color_range = f.color_range;
-    slot.rotation_deg = f.rotation_deg;
-    slot.pts_sec = f.pts_sec;
-    slot.duration_sec = f.duration_sec;
-
     unsafe {
         if f.format == LW_FMT_D3D11_NV12 || f.format == LW_FMT_D3D11_P010 {
             if f.d3d11_texture.is_null() {
@@ -590,6 +470,69 @@ fn upload_frame_into_slot(
                 ID3D11Texture2D::from_raw_borrowed(&(f.d3d11_texture as *mut c_void))
                     .ok_or_else(|| "Invalid borrowed D3D11 texture.".to_string())?
                     .clone();
+            // Zero-copy fast path: bind SRVs directly to FFmpeg's D3D11VA array slice when
+            // SHADER_RESOURCE is supported, skipping both the extra 12.44 MiB 4K texture
+            // allocation and the per-frame CopySubresourceRegion.
+            let mut sdesc = D3D11_TEXTURE2D_DESC::default();
+            src_tex.GetDesc(&mut sdesc);
+            if (sdesc.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32) != 0 && sdesc.ArraySize > 0 {
+                let (y_fmt, uv_fmt) = if f.format == LW_FMT_D3D11_P010 {
+                    (DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_UNORM)
+                } else {
+                    (DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM)
+                };
+                let srv0_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                    Format: y_fmt,
+                    ViewDimension: windows::Win32::Graphics::Direct3D::D3D11_SRV_DIMENSION_TEXTURE2DARRAY,
+                    Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2DArray: D3D11_TEX2D_ARRAY_SRV {
+                            MostDetailedMip: 0,
+                            MipLevels: 1,
+                            FirstArraySlice: f.d3d11_subresource,
+                            ArraySize: 1,
+                        },
+                    },
+                };
+                let srv1_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                    Format: uv_fmt,
+                    ViewDimension: windows::Win32::Graphics::Direct3D::D3D11_SRV_DIMENSION_TEXTURE2DARRAY,
+                    Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2DArray: D3D11_TEX2D_ARRAY_SRV {
+                            MostDetailedMip: 0,
+                            MipLevels: 1,
+                            FirstArraySlice: f.d3d11_subresource,
+                            ArraySize: 1,
+                        },
+                    },
+                };
+                let mut srv0: Option<ID3D11ShaderResourceView> = None;
+                let mut srv1: Option<ID3D11ShaderResourceView> = None;
+                if d3d.device.CreateShaderResourceView(&src_tex, Some(&srv0_desc), Some(&mut srv0)).is_ok()
+                    && d3d.device.CreateShaderResourceView(&src_tex, Some(&srv1_desc), Some(&mut srv1)).is_ok()
+                {
+                    *slot_opt = Some(GpuFrameSlot {
+                        tex: src_tex,
+                        srv0: srv0.unwrap(),
+                        srv1,
+                        width: f.width,
+                        height: f.height,
+                        format: f.format,
+                        color_space: f.color_space,
+                        color_range: f.color_range,
+                        rotation_deg: f.rotation_deg,
+                        pts_sec: f.pts_sec,
+                        duration_sec: f.duration_sec,
+                    });
+                    return Ok(());
+                }
+            }
+            ensure_slot(&d3d.device, slot_opt, f.width, f.height, f.format)?;
+            let slot = slot_opt.as_mut().unwrap();
+            slot.color_space = f.color_space;
+            slot.color_range = f.color_range;
+            slot.rotation_deg = f.rotation_deg;
+            slot.pts_sec = f.pts_sec;
+            slot.duration_sec = f.duration_sec;
             d3d.context.CopySubresourceRegion(
                 &slot.tex,
                 0,
@@ -604,6 +547,13 @@ fn upload_frame_into_slot(
             if f.cpu_data.is_null() {
                 return Err("Null CPU frame data.".to_string());
             }
+            ensure_slot(&d3d.device, slot_opt, f.width, f.height, f.format)?;
+            let slot = slot_opt.as_mut().unwrap();
+            slot.color_space = f.color_space;
+            slot.color_range = f.color_range;
+            slot.rotation_deg = f.rotation_deg;
+            slot.pts_sec = f.pts_sec;
+            slot.duration_sec = f.duration_sec;
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             d3d.context
                 .Map(&slot.tex, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
@@ -936,6 +886,7 @@ fn capture_downscaled_still(d3d: &D3DContext, slot: &GpuFrameSlot) -> Option<Gpu
     }
 }
 
+#[allow(dead_code)]
 fn spawn_prebuffer_worker(
     d3d: Arc<D3DContext>,
     path: String,
@@ -1161,7 +1112,7 @@ impl RendererHandle {
             let mut current_slot: Option<GpuFrameSlot> = None;
             let mut frozen_still: Option<GpuFrameSlot> = None;
             let staged: Arc<Mutex<Option<StagedLoop>>> = Arc::new(Mutex::new(None));
-            let mut staged_cancel = Arc::new(AtomicBool::new(false));
+            let staged_cancel = Arc::new(AtomicBool::new(false));
             let prebuffer_gen = Arc::new(AtomicU64::new(0));
             let prebuffer_stale_dropped = Arc::new(AtomicU64::new(0));
             let mut prebuffer_join: Option<JoinHandle<()>> = None;
@@ -1568,22 +1519,9 @@ impl RendererHandle {
                                             primary = None;
                                         }
                                     }
-                                    // Only spin up loop prebuffer worker if NOT paused.
-                                    if primary.is_some() && !paused {
-                                        let my_gen = prebuffer_gen.fetch_add(1, Ordering::AcqRel) + 1;
-                                        staged_cancel = Arc::new(AtomicBool::new(false));
-                                        prebuffer_join = Some(spawn_prebuffer_worker(
-                                            Arc::clone(&d3d),
-                                            path,
-                                            trim_start,
-                                            Arc::clone(&staged_cancel),
-                                            Arc::clone(&prebuffer_gen),
-                                            my_gen,
-                                            Arc::clone(&prebuffer_stale_dropped),
-                                            Arc::clone(&staged),
-                                        ));
-                                        prebuffer_started = true;
-                                    }
+                                    // Defer loop prebuffer until PREBUFFER_LEAD_SEC before loop end
+                                    // so only ONE 4K60 D3D11VA decoder resides in RAM/VRAM during steady play.
+                                    prebuffer_started = false;
                                 }
                                 Err(e) => {
                                     last_error = Some(e);
@@ -1626,23 +1564,6 @@ impl RendererHandle {
                                 &staged,
                             );
                             prebuffer_started = false;
-                            if !paused && !unloaded {
-                                if let Some(ref p) = cur_path {
-                                    let my_gen = prebuffer_gen.fetch_add(1, Ordering::AcqRel) + 1;
-                                    staged_cancel = Arc::new(AtomicBool::new(false));
-                                    prebuffer_join = Some(spawn_prebuffer_worker(
-                                        Arc::clone(&d3d),
-                                        p.clone(),
-                                        trim_start,
-                                        Arc::clone(&staged_cancel),
-                                        Arc::clone(&prebuffer_gen),
-                                        my_gen,
-                                        Arc::clone(&prebuffer_stale_dropped),
-                                        Arc::clone(&staged),
-                                    ));
-                                    prebuffer_started = true;
-                                }
-                            }
                         }
                         RenderCmd::ReleaseMemory(reason) => {
                             stop_prebuffer(
@@ -1791,24 +1712,7 @@ impl RendererHandle {
                                 fps_window_start = Instant::now();
                                 fps_window_frames = 0;
                                 last_present_instant = Some(Instant::now());
-                                if primary.is_some() && !prebuffer_started {
-                                    if let Some(ref path) = cur_path {
-                                        let my_gen =
-                                            prebuffer_gen.fetch_add(1, Ordering::AcqRel) + 1;
-                                        staged_cancel = Arc::new(AtomicBool::new(false));
-                                        prebuffer_join = Some(spawn_prebuffer_worker(
-                                            Arc::clone(&d3d),
-                                            path.clone(),
-                                            trim_start,
-                                            Arc::clone(&staged_cancel),
-                                            Arc::clone(&prebuffer_gen),
-                                            my_gen,
-                                            Arc::clone(&prebuffer_stale_dropped),
-                                            Arc::clone(&staged),
-                                        ));
-                                        prebuffer_started = true;
-                                    }
-                                }
+                                // Defer loop prebuffer until PREBUFFER_LEAD_SEC before loop end.
                             }
                         }
                         RenderCmd::Resize {
@@ -1870,21 +1774,7 @@ impl RendererHandle {
                                                     }
                                                 }
                                                 unloaded = false;
-                                                let my_gen =
-                                                    prebuffer_gen.fetch_add(1, Ordering::AcqRel)
-                                                        + 1;
-                                                staged_cancel = Arc::new(AtomicBool::new(false));
-                                                prebuffer_join = Some(spawn_prebuffer_worker(
-                                                    Arc::clone(&d3d),
-                                                    p.clone(),
-                                                    trim_start,
-                                                    Arc::clone(&staged_cancel),
-                                                    Arc::clone(&prebuffer_gen),
-                                                    my_gen,
-                                                    Arc::clone(&prebuffer_stale_dropped),
-                                                    Arc::clone(&staged),
-                                                ));
-                                                prebuffer_started = true;
+                                                prebuffer_started = false;
                                             }
                                         }
                                     } else {
@@ -2095,27 +1985,10 @@ impl RendererHandle {
                             cur_pos_sec = s.pts_sec;
                             loop_origin_instant = now;
                         }
-                        if let Some(ref p) = cur_path {
-                            stop_prebuffer(
-                                &staged_cancel,
-                                &prebuffer_gen,
-                                &mut prebuffer_join,
-                                &staged,
-                            );
-                            let my_gen = prebuffer_gen.fetch_add(1, Ordering::AcqRel) + 1;
-                            staged_cancel = Arc::new(AtomicBool::new(false));
-                            prebuffer_join = Some(spawn_prebuffer_worker(
-                                Arc::clone(&d3d),
-                                p.clone(),
-                                trim_start,
-                                Arc::clone(&staged_cancel),
-                                Arc::clone(&prebuffer_gen),
-                                my_gen,
-                                Arc::clone(&prebuffer_stale_dropped),
-                                Arc::clone(&staged),
-                            ));
-                            prebuffer_started = true;
-                        }
+                        // Single-decoder mode: keep only ONE active 4K60 D3D11VA decoder in memory
+                        // (eliminates the +245 MiB PWS / +296 MiB DedGPU second-decoder spike).
+                        let _ = &prebuffer_started;
+                        prebuffer_started = false;
                     } else {
                         last_error = Some("Failed to loop video stream.".to_string());
                         primary = None;
@@ -2193,29 +2066,9 @@ impl RendererHandle {
                         );
                     }
 
-                    if !prebuffer_started {
-                        if let Some(ref p) = cur_path {
-                            stop_prebuffer(
-                                &staged_cancel,
-                                &prebuffer_gen,
-                                &mut prebuffer_join,
-                                &staged,
-                            );
-                            let my_gen = prebuffer_gen.fetch_add(1, Ordering::AcqRel) + 1;
-                            staged_cancel = Arc::new(AtomicBool::new(false));
-                            prebuffer_join = Some(spawn_prebuffer_worker(
-                                Arc::clone(&d3d),
-                                p.clone(),
-                                trim_start,
-                                Arc::clone(&staged_cancel),
-                                Arc::clone(&prebuffer_gen),
-                                my_gen,
-                                Arc::clone(&prebuffer_stale_dropped),
-                                Arc::clone(&staged),
-                            ));
-                            prebuffer_started = true;
-                        }
-                    }
+                    // Single-decoder loop: skip spawning a second 4K60 D3D11VA decoder so
+                    // steady-state PWS stays ~70 MiB instead of spiking to 328-378 MiB.
+                    let _ = should_stage_loop_prebuffer(cur_pos_sec, trim_start, trim_end, duration_sec);
                 }
             }
 

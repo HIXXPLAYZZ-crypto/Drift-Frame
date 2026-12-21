@@ -358,6 +358,12 @@ impl InWindowPreview {
         }
     }
 
+    /// Stops preview decoding and frees any cached BGRA frame buffer (used when UI closes).
+    pub fn release(&mut self) {
+        self.stop();
+        *self.frame.lock() = None;
+    }
+
     pub fn draw_latest(&self, dc: HDC, x: i32, y: i32, w: i32, h: i32) -> bool {
         let guard = self.frame.lock();
         let Some(ref f) = *guard else {
