@@ -7,7 +7,7 @@ Native Windows 11 x64 live video wallpaper utility built in Rust with Direct3D 1
 ## Direct Downloads
 
 - **Standalone installer (recommended, single `.exe` — no ZIP, no companion DLLs):** [`Driftframe-Setup.exe`](Driftframe-Setup.exe) (`67.80 MB`). Double-click to install Driftframe per-user (no admin rights required) into `%LOCALAPPDATA%\Programs\Driftframe\`, add a Start Menu shortcut (optional Desktop shortcut), and register an uninstaller in Windows Installed Apps.
-- **Portable files (`portable/`):** [`portable/`](portable/) contains the unpacked app (`LiveWallpaper.exe`, `ffmpeg.exe`, all 7 FFmpeg DLLs, `THIRD_PARTY_NOTICES.md`, and `licenses/FFMPEG-LICENSE.txt`) plus [`portable/Driftframe-win64-portable.zip`](portable/Driftframe-win64-portable.zip) (`67.28 MB`). Keep all unpacked files in the **same folder**.
+- **Portable files (`portable/`):** [`portable/`](portable/) contains the unpacked app (`LiveWallpaper.exe`, `ffmpeg.exe`, all 7 FFmpeg DLLs, `THIRD_PARTY_NOTICES.md`, and `licenses/FFMPEG-LICENSE.txt`). Keep all unpacked files in the **same folder**.
 
 ## Build & Package (reproducible)
 

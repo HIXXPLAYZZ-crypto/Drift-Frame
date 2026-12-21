@@ -18,6 +18,6 @@ Everything needed to run Driftframe without Rust, Cargo, or manual setup is in t
 - `THIRD_PARTY_NOTICES.md`
 - `licenses/FFMPEG-LICENSE.txt`
 
-Or download the single bundled archive instead: `Driftframe-win64-portable.zip`.
+*(For a single-file install without downloading individual files, use `Driftframe-Setup.exe` from the repository root.)*
 
 *(Do not redistribute `LiveWallpaper.exe` alone without the companion DLLs and `licenses/FFMPEG-LICENSE.txt`.)*
