@@ -1,0 +1,2777 @@
+#![windows_subsystem = "windows"]
+
+mod api;
+mod config;
+mod converter;
+mod desktop;
+mod foreground;
+mod probe;
+mod renderer;
+mod startup;
+mod thumbnails;
+mod tray;
+
+use parking_lot::Mutex;
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
+use std::sync::Arc;
+use std::thread;
+
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{
+    COLORREF, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, RECT, WPARAM,
+};
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
+    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect,
+    InvalidateRect, RoundRect, SelectObject, SetBkMode, SetTextColor, DT_CENTER, DT_END_ELLIPSIS,
+    DT_LEFT, DT_SINGLELINE, DT_VCENTER, HBITMAP, HDC, HFONT, PAINTSTRUCT, PS_SOLID, SRCCOPY,
+    TRANSPARENT,
+};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows::Win32::System::RemoteDesktop::{
+    WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
+};
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess};
+use windows::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
+use windows::Win32::UI::HiDpi::{
+    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW,
+    GetClientRect, GetMessageW, KillTimer, LoadCursorW, MessageBoxW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SendMessageW, SetForegroundWindow,
+    SetTimer, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, IDC_ARROW, MB_ICONERROR,
+    MB_OK, MSG, SW_HIDE, SW_RESTORE, SW_SHOW, WM_ACTIVATEAPP, WM_APP, WM_CLOSE, WM_CREATE,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_POWERBROADCAST,
+    WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    WS_DISABLED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_MINIMIZEBOX,
+    WS_OVERLAPPED, WS_POPUP, WS_SYSMENU,
+};
+
+use api::{ApiAction, ApiBackend, ApiServer, StatusSnapshot};
+use config::{
+    load_config, load_or_create_api_token, save_config, AppConfig, FitMode, RecentItem,
+};
+use converter::ConverterHandle;
+use desktop::{
+    attach_wallpaper_window, refresh_wallpaper_bounds, restore_normal_desktop, DesktopAttachInfo,
+};
+use foreground::{classify_foreground_window, ForegroundMonitor, ForegroundState, WM_FOREGROUND_CHANGED};
+use probe::{probe_video_file, validate_local_video_path, ProbeInfo};
+use renderer::{RenderCmd, RendererHandle};
+use startup::{is_start_with_windows_enabled, set_start_with_windows};
+use thumbnails::{
+    clear_thumbnail_cache, draw_hbitmap_fit, generate_thumbnail, load_bmp_hbitmap, InWindowPreview,
+};
+use tray::{
+    add_tray_icon, remove_tray_icon, show_tray_menu, update_tray_tip, ID_TRAY_OPEN, ID_TRAY_QUIT,
+    ID_TRAY_TOGGLE_PAUSE, WM_TRAYICON,
+};
+
+const WM_API_SYNC: u32 = WM_APP + 20;
+const WM_SHOW_UI: u32 = WM_APP + 21;
+const WM_PREVIEW_FRAME: u32 = WM_APP + 22;
+const TIMER_UI_REFRESH_ID: usize = 1;
+const TIMER_RECOVER_ID: usize = 2;
+
+const PBT_APMSUSPEND: usize = 0x0004;
+const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+const PBT_APMRESUMESUSPEND: usize = 0x0007;
+const WTS_SESSION_LOCK: usize = 0x7;
+const WTS_SESSION_UNLOCK: usize = 0x8;
+
+// Matte black / charcoal / white palette matching Driftframe reference image (RGB macro = 0x00BBGGRR)
+const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
+    COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
+}
+
+const C_BG: COLORREF = rgb(0x14, 0x14, 0x14);
+const C_SURFACE: COLORREF = rgb(0x1B, 0x1B, 0x1B);
+const C_CARD: COLORREF = rgb(0x1E, 0x1E, 0x1E);
+const C_TAB_ACTIVE: COLORREF = rgb(0x2C, 0x2C, 0x2C);
+const C_BTN: COLORREF = rgb(0x22, 0x22, 0x22);
+const C_BORDER: COLORREF = rgb(0x36, 0x36, 0x36);
+const C_BORDER_STRONG: COLORREF = rgb(0x52, 0x52, 0x52);
+const C_DIVIDER: COLORREF = rgb(0x29, 0x29, 0x29);
+const C_WHITE: COLORREF = rgb(0xF2, 0xF2, 0xF2);
+const C_BLACK_TEXT: COLORREF = rgb(0x12, 0x12, 0x12);
+const C_MUTED: COLORREF = rgb(0x9A, 0x9A, 0x9A);
+const C_TRACK: COLORREF = rgb(0x40, 0x40, 0x40);
+const C_BADGE: COLORREF = rgb(0x18, 0x18, 0x18);
+const C_TOGGLE_OFF: COLORREF = rgb(0x32, 0x32, 0x32);
+const C_MISSING_BG: COLORREF = rgb(0x18, 0x18, 0x18);
+const C_ERR_TEXT: COLORREF = rgb(0xE0, 0x80, 0x80);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveTab {
+    NowPlaying,
+    Recent,
+    Settings,
+}
+
+#[derive(Debug, Clone)]
+struct PendingPreview {
+    path: String,
+    probe: ProbeInfo,
+    trim_start_sec: f64,
+    trim_end_sec: Option<f64>,
+    thumbnail_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HitTarget {
+    TabNowPlaying,
+    TabRecent,
+    TabSettings,
+    ChooseVideo,
+    PreviewPlayToggle,
+    TrimStartHandle,
+    TrimEndHandle,
+    PauseResume,
+    ApplyWallpaper,
+    ConvertCopy,
+    CancelConvert,
+    RecentRowBtn(usize),
+    ClearHistory,
+    TogglePauseApp,
+    TogglePauseLock,
+    ToggleStartWindows,
+    ToggleFitFill,
+}
+
+fn wide_null(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+}
+
+fn fmt_mmss(sec: f64) -> String {
+    let s = sec.max(0.0).round() as u64;
+    format!("{:02}:{:02}", s / 60, s % 60)
+}
+
+fn process_memory_mb() -> f64 {
+    unsafe {
+        let mut pmc = PROCESS_MEMORY_COUNTERS::default();
+        pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        if GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb).is_ok() {
+            pmc.WorkingSetSize as f64 / (1024.0 * 1024.0)
+        } else {
+            0.0
+        }
+    }
+}
+
+fn file_name_of(path: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.to_string())
+}
+
+fn pt_in_rect(r: &RECT, x: i32, y: i32) -> bool {
+    x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+}
+
+struct SharedState {
+    config: AppConfig,
+    applied_probe: Option<ProbeInfo>,
+    applied_thumb: Option<String>,
+    pending: Option<PendingPreview>,
+    attach_info: Option<DesktopAttachInfo>,
+    attach_error: Option<String>,
+    missing_file: bool,
+    manual_paused: bool,
+    locked_or_sleeping: bool,
+    fg_state: ForegroundState,
+    status_message: String,
+    api_bind: String,
+    recovery_attempts: u32,
+}
+
+struct AppCore {
+    state: Mutex<SharedState>,
+    renderer: Mutex<Option<RendererHandle>>,
+    converter: Arc<ConverterHandle>,
+    ui_hwnd: Mutex<isize>,
+    wp_hwnd: Mutex<isize>,
+    taskbar_created_msg: u32,
+}
+
+impl AppCore {
+    fn compute_effective_pause(&self) -> (bool, Option<String>) {
+        let st = self.state.lock();
+        if st.config.pause_on_lock_or_sleep && st.locked_or_sleeping {
+            return (true, Some("session_locked_or_asleep".to_string()));
+        }
+        if st.manual_paused {
+            return (true, Some("manual".to_string()));
+        }
+        if st.config.pause_when_app_in_front {
+            match &st.fg_state {
+                ForegroundState::Desktop => {}
+                ForegroundState::DriftframeUi => {
+                    return (true, Some("driftframe_in_front".to_string()));
+                }
+                ForegroundState::AppInFront(cls) => {
+                    return (true, Some(format!("app_in_front:{cls}")));
+                }
+            }
+        }
+        (false, None)
+    }
+
+    fn apply_pause_state(&self) {
+        let (paused, reason) = self.compute_effective_pause();
+        if let Some(ref r) = *self.renderer.lock() {
+            r.send(RenderCmd::SetPaused(paused, reason.clone()));
+        }
+        let tip = if paused {
+            "Driftframe (Paused)"
+        } else {
+            "Driftframe"
+        };
+        let hwnd = HWND(*self.ui_hwnd.lock() as *mut _);
+        if !hwnd.0.is_null() {
+            update_tray_tip(hwnd, tip);
+        }
+    }
+
+    fn refresh_foreground_state(&self) {
+        let ui = HWND(*self.ui_hwnd.lock() as *mut _);
+        let new_fg = classify_foreground_window(ui);
+        let changed = {
+            let mut st = self.state.lock();
+            if st.fg_state != new_fg {
+                st.fg_state = new_fg;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.apply_pause_state();
+            if !ui.0.is_null() {
+                unsafe {
+                    let _ = PostMessageW(ui, WM_API_SYNC, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+    }
+
+    fn load_wallpaper_internal(
+        &self,
+        path: String,
+        trim_start: f64,
+        trim_end: Option<f64>,
+        fit_mode: FitMode,
+        persist_as_source: bool,
+        reset_manual_pause: bool,
+    ) -> Result<(), String> {
+        let info = probe_video_file(&path);
+        if !info.ok {
+            let err = info
+                .error
+                .clone()
+                .unwrap_or_else(|| "Unsupported or corrupt video file.".to_string());
+            let mut st = self.state.lock();
+            st.status_message = err.clone();
+            st.missing_file = !Path::new(&path).is_file();
+            return Err(err);
+        }
+
+        let effective_end = trim_end.filter(|&e| {
+            e.is_finite()
+                && e > trim_start + 0.1
+                && (info.duration_sec <= 0.1 || e <= info.duration_sec + 0.05)
+        });
+        let thumb = generate_thumbnail(&info.path, trim_start.max(0.25));
+
+        {
+            let mut st = self.state.lock();
+            if persist_as_source {
+                st.config.video_path = Some(info.path.clone());
+                st.config.cached_playback_path = None;
+                st.config.upsert_recent(
+                    info.path.clone(),
+                    info.width,
+                    info.height,
+                    info.fps,
+                    info.duration_sec,
+                    info.codec.clone(),
+                    thumb.clone(),
+                );
+            }
+            st.config.trim_start_sec = trim_start.max(0.0);
+            st.config.trim_end_sec = effective_end;
+            st.config.fit_mode = fit_mode;
+            if reset_manual_pause {
+                st.config.paused = false;
+                st.manual_paused = false;
+            }
+            st.missing_file = false;
+            st.applied_probe = Some(info.clone());
+            st.applied_thumb = thumb;
+            st.pending = None;
+            st.status_message = format!("Applied {}", file_name_of(&info.path));
+            let _ = save_config(&st.config);
+        }
+
+        if let Some(ref r) = *self.renderer.lock() {
+            r.send(RenderCmd::Load {
+                path: info.path,
+                trim_start: trim_start.max(0.0),
+                trim_end: effective_end,
+                fit_mode,
+            });
+        }
+        // Respect foreground/lock/manual pause immediately after loading!
+        self.apply_pause_state();
+        Ok(())
+    }
+
+    fn select_pending_preview(&self, path: String) -> Result<PendingPreview, String> {
+        let info = probe_video_file(&path);
+        if !info.ok {
+            let err = info
+                .error
+                .clone()
+                .unwrap_or_else(|| "Unsupported or corrupt video file.".to_string());
+            self.state.lock().status_message = err.clone();
+            return Err(err);
+        }
+        let thumb = generate_thumbnail(&info.path, 0.25);
+        let prev = PendingPreview {
+            path: info.path.clone(),
+            probe: info.clone(),
+            trim_start_sec: 0.0,
+            trim_end_sec: if info.duration_sec > 0.2 {
+                Some(info.duration_sec)
+            } else {
+                None
+            },
+            thumbnail_path: thumb.clone(),
+        };
+        let mut st = self.state.lock();
+        st.config.upsert_recent(
+            info.path,
+            info.width,
+            info.height,
+            info.fps,
+            info.duration_sec,
+            info.codec,
+            thumb,
+        );
+        let _ = save_config(&st.config);
+        st.pending = Some(prev.clone());
+        st.status_message = "Previewing selection — not applied to desktop yet.".to_string();
+        Ok(prev)
+    }
+
+    fn restore_saved_wallpaper(&self) {
+        let (path_opt, ts, te, fm, paused) = {
+            let st = self.state.lock();
+            (
+                st.config.effective_playback_path().map(str::to_string),
+                st.config.trim_start_sec,
+                st.config.trim_end_sec,
+                st.config.fit_mode,
+                st.config.paused,
+            )
+        };
+        let Some(p) = path_opt else {
+            self.state.lock().status_message = "No wallpaper applied".to_string();
+            return;
+        };
+        if !Path::new(&p).is_file() {
+            let mut st = self.state.lock();
+            st.missing_file = true;
+            st.status_message = "Missing file — use Locate to restore".to_string();
+            return;
+        }
+        if paused {
+            self.state.lock().manual_paused = true;
+        }
+        let _ = self.load_wallpaper_internal(p, ts, te, fm, false, false);
+        self.apply_pause_state();
+    }
+
+    fn status_snapshot(&self) -> StatusSnapshot {
+        let st = self.state.lock();
+        let playback = self
+            .renderer
+            .lock()
+            .as_ref()
+            .map(|r| r.metrics())
+            .unwrap_or_default();
+        let fg_label = match &st.fg_state {
+            ForegroundState::Desktop => "desktop".to_string(),
+            ForegroundState::DriftframeUi => "driftframe_ui".to_string(),
+            ForegroundState::AppInFront(c) => format!("app_in_front:{c}"),
+        };
+        StatusSnapshot {
+            app: "Driftframe",
+            version: "v1",
+            attach_mode: st
+                .attach_info
+                .as_ref()
+                .map(|i| i.mode.as_str().to_string())
+                .unwrap_or_else(|| "detached".to_string()),
+            attached: st.attach_info.is_some(),
+            attach_error: st.attach_error.clone(),
+            missing_file: st.missing_file,
+            foreground_state: fg_label,
+            manual_paused: st.manual_paused,
+            config: st.config.clone(),
+            playback,
+            conversion: self.converter.snapshot(),
+            api_bind: st.api_bind.clone(),
+            memory_mb: process_memory_mb(),
+        }
+    }
+
+    fn runtime_status_text(&self) -> String {
+        let st = self.state.lock();
+        if st.missing_file {
+            return "Missing file — locate video to restore".to_string();
+        }
+        if st.config.video_path.is_none() {
+            return "No wallpaper applied".to_string();
+        }
+        drop(st);
+        let (paused, reason) = self.compute_effective_pause();
+        if paused {
+            match reason.as_deref() {
+                Some("manual") => "Paused — manual".to_string(),
+                Some("driftframe_in_front") => "Paused — Driftframe in front".to_string(),
+                Some("session_locked_or_asleep") => "Paused — session locked or asleep".to_string(),
+                Some(r) if r.starts_with("app_in_front:") => {
+                    let cls = r.strip_prefix("app_in_front:").unwrap_or("app");
+                    format!("Paused — app in front ({cls})")
+                }
+                _ => "Paused".to_string(),
+            }
+        } else {
+            let m = self
+                .renderer
+                .lock()
+                .as_ref()
+                .map(|r| r.metrics())
+                .unwrap_or_default();
+            if m.active {
+                "Playing on desktop".to_string()
+            } else {
+                "Ready".to_string()
+            }
+        }
+    }
+}
+
+struct BackendImpl {
+    core: Arc<AppCore>,
+}
+
+impl ApiBackend for BackendImpl {
+    fn status(&self) -> StatusSnapshot {
+        self.core.status_snapshot()
+    }
+
+    fn execute(&self, action: ApiAction) -> Result<StatusSnapshot, (u16, String)> {
+        match action {
+            ApiAction::SelectWallpaper {
+                path,
+                trim_start,
+                trim_end,
+                fit_mode,
+            } => {
+                let (cur_ts, cur_te, cur_fm) = {
+                    let st = self.core.state.lock();
+                    (
+                        st.config.trim_start_sec,
+                        st.config.trim_end_sec,
+                        st.config.fit_mode,
+                    )
+                };
+                let ts = trim_start.unwrap_or(cur_ts);
+                let te = trim_end.unwrap_or(cur_te);
+                let fm = fit_mode.unwrap_or(cur_fm);
+                self.core
+                    .load_wallpaper_internal(path, ts, te, fm, true, true)
+                    .map_err(|e| (400, e))?;
+            }
+            ApiAction::SetPlayback { action } => {
+                match action.as_str() {
+                    "pause" => {
+                        let mut st = self.core.state.lock();
+                        st.manual_paused = true;
+                        st.config.paused = true;
+                        let _ = save_config(&st.config);
+                    }
+                    "resume" => {
+                        let mut st = self.core.state.lock();
+                        st.manual_paused = false;
+                        st.config.paused = false;
+                        let _ = save_config(&st.config);
+                    }
+                    "toggle" => {
+                        let mut st = self.core.state.lock();
+                        st.manual_paused = !st.manual_paused;
+                        st.config.paused = st.manual_paused;
+                        let _ = save_config(&st.config);
+                    }
+                    "stop" => {
+                        if let Some(ref r) = *self.core.renderer.lock() {
+                            r.send(RenderCmd::Stop);
+                        }
+                        self.core.state.lock().status_message = "Stopped".to_string();
+                    }
+                    _ => return Err((400, "Invalid playback action.".to_string())),
+                }
+                self.core.apply_pause_state();
+            }
+            ApiAction::UpdateSettings {
+                fit_mode,
+                trim_start_sec,
+                trim_end_sec,
+                pause_when_app_in_front,
+                pause_on_lock_or_sleep,
+                start_with_windows,
+            } => {
+                if let Some(sw) = start_with_windows {
+                    set_start_with_windows(sw).map_err(|e| (500, e))?;
+                }
+                let (new_fm, new_ts, new_te) = {
+                    let mut st = self.core.state.lock();
+                    if let Some(fm) = fit_mode {
+                        st.config.fit_mode = fm;
+                    }
+                    if let Some(ts) = trim_start_sec {
+                        st.config.trim_start_sec = ts.max(0.0);
+                    }
+                    if let Some(te) = trim_end_sec {
+                        st.config.trim_end_sec = te;
+                    }
+                    if let Some(pa) = pause_when_app_in_front {
+                        st.config.pause_when_app_in_front = pa;
+                    }
+                    if let Some(pl) = pause_on_lock_or_sleep {
+                        st.config.pause_on_lock_or_sleep = pl;
+                    }
+                    if let Some(sw) = start_with_windows {
+                        st.config.start_with_windows = sw;
+                    }
+                    st.config.sanitize();
+                    let _ = save_config(&st.config);
+                    (
+                        st.config.fit_mode,
+                        st.config.trim_start_sec,
+                        st.config.trim_end_sec,
+                    )
+                };
+                if let Some(ref r) = *self.core.renderer.lock() {
+                    r.send(RenderCmd::SetFitMode(new_fm));
+                    r.send(RenderCmd::SetTrim {
+                        start: new_ts,
+                        end: new_te,
+                    });
+                }
+                self.core.apply_pause_state();
+            }
+            ApiAction::ClearHistory => {
+                self.core.state.lock().config.clear_recent_history();
+                let cfg = self.core.state.lock().config.clone();
+                let _ = save_config(&cfg);
+                clear_thumbnail_cache();
+            }
+            ApiAction::StartConversion { path } => {
+                let src = match path {
+                    Some(p) => p,
+                    None => self
+                        .core
+                        .state
+                        .lock()
+                        .pending
+                        .as_ref()
+                        .map(|p| p.path.clone())
+                        .or_else(|| self.core.state.lock().config.video_path.clone())
+                        .ok_or_else(|| (400, "No video selected to convert.".to_string()))?,
+                };
+                let probe = probe_video_file(&src);
+                if !probe.ok {
+                    return Err((
+                        400,
+                        probe
+                            .error
+                            .unwrap_or_else(|| "Source video is not readable.".to_string()),
+                    ));
+                }
+                let core_done = Arc::clone(&self.core);
+                self.core
+                    .converter
+                    .start(
+                        probe.path,
+                        probe.duration_sec,
+                        Some(Box::new(move |res| {
+                            if let Ok(cached_path) = res {
+                                let (ts, te, fm) = {
+                                    let mut st = core_done.state.lock();
+                                    st.config.cached_playback_path = Some(cached_path.clone());
+                                    let _ = save_config(&st.config);
+                                    (
+                                        st.config.trim_start_sec,
+                                        st.config.trim_end_sec,
+                                        st.config.fit_mode,
+                                    )
+                                };
+                                let _ = core_done.load_wallpaper_internal(
+                                    cached_path,
+                                    ts,
+                                    te,
+                                    fm,
+                                    false,
+                                    false,
+                                );
+                            }
+                            let ui = HWND(*core_done.ui_hwnd.lock() as *mut _);
+                            if !ui.0.is_null() {
+                                unsafe {
+                                    let _ = PostMessageW(ui, WM_API_SYNC, WPARAM(0), LPARAM(0));
+                                }
+                            }
+                        })),
+                    )
+                    .map_err(|e| (409, e))?;
+            }
+            ApiAction::CancelConversion => {
+                self.core.converter.cancel();
+            }
+        }
+        let ui = HWND(*self.core.ui_hwnd.lock() as *mut _);
+        if !ui.0.is_null() {
+            unsafe {
+                let _ = PostMessageW(ui, WM_API_SYNC, WPARAM(0), LPARAM(0));
+            }
+        }
+        Ok(self.core.status_snapshot())
+    }
+}
+
+struct HitRegion {
+    rect: RECT,
+    target: HitTarget,
+}
+
+struct UiState {
+    core: Arc<AppCore>,
+    dpi: u32,
+    tab: ActiveTab,
+    scroll_y: i32,
+    hits: Vec<HitRegion>,
+    dragging_trim: Option<HitTarget>,
+    trim_track_rect: RECT,
+    preview_player: InWindowPreview,
+    thumb_cache: std::collections::HashMap<String, Option<HBITMAP>>,
+    font_title: HFONT,
+    font_heading: HFONT,
+    font_body: HFONT,
+    font_body_bold: HFONT,
+    font_small: HFONT,
+    font_small_bold: HFONT,
+    _fg_monitor: Option<ForegroundMonitor>,
+}
+
+impl UiState {
+    fn s(&self, px: i32) -> i32 {
+        (px * self.dpi as i32) / 96
+    }
+
+    fn get_thumb(&mut self, path: &str) -> Option<HBITMAP> {
+        if let Some(entry) = self.thumb_cache.get(path) {
+            return *entry;
+        }
+        let bmp = load_bmp_hbitmap(path);
+        self.thumb_cache.insert(path.to_string(), bmp);
+        bmp
+    }
+
+    fn clear_thumb_bitmaps(&mut self) {
+        unsafe {
+            for (_, v) in self.thumb_cache.drain() {
+                if let Some(b) = v {
+                    let _ = DeleteObject(b);
+                }
+            }
+        }
+    }
+
+    fn active_display_duration(&self) -> f64 {
+        let st = self.core.state.lock();
+        if let Some(ref p) = st.pending {
+            p.probe.duration_sec.max(1.0)
+        } else if let Some(ref p) = st.applied_probe {
+            p.duration_sec.max(1.0)
+        } else {
+            12.0
+        }
+    }
+
+    fn active_trim(&self) -> (f64, f64, f64) {
+        let st = self.core.state.lock();
+        let dur = if let Some(ref p) = st.pending {
+            p.probe.duration_sec.max(1.0)
+        } else if let Some(ref p) = st.applied_probe {
+            p.duration_sec.max(1.0)
+        } else {
+            0.0
+        };
+        if let Some(ref p) = st.pending {
+            let e = p.trim_end_sec.unwrap_or(dur).clamp(0.1, dur.max(0.1));
+            (p.trim_start_sec.clamp(0.0, e), e, dur)
+        } else {
+            let e = st
+                .config
+                .trim_end_sec
+                .unwrap_or(dur)
+                .clamp(0.1, dur.max(0.1));
+            (st.config.trim_start_sec.clamp(0.0, e), e, dur)
+        }
+    }
+}
+
+fn make_font(face: &str, px: i32, weight: i32) -> HFONT {
+    let wf = wide_null(face);
+    unsafe {
+        CreateFontW(
+            -px,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            5,
+            0,
+            PCWSTR(wf.as_ptr()),
+        )
+    }
+}
+
+unsafe fn fill_round_rect(
+    dc: HDC,
+    r: RECT,
+    radius: i32,
+    fill: COLORREF,
+    border: Option<COLORREF>,
+) {
+    let br = CreateSolidBrush(fill);
+    let pen = if let Some(bc) = border {
+        CreatePen(PS_SOLID, 1, bc)
+    } else {
+        CreatePen(PS_SOLID, 1, fill)
+    };
+    let old_br = SelectObject(dc, br);
+    let old_pen = SelectObject(dc, pen);
+    let _ = RoundRect(dc, r.left, r.top, r.right, r.bottom, radius, radius);
+    SelectObject(dc, old_br);
+    SelectObject(dc, old_pen);
+    let _ = DeleteObject(br);
+    let _ = DeleteObject(pen);
+}
+
+unsafe fn draw_text_in(
+    dc: HDC,
+    text: &str,
+    mut r: RECT,
+    font: HFONT,
+    color: COLORREF,
+    flags: u32,
+) {
+    let mut w = wide_null(text);
+    w.pop();
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, color);
+    let old = SelectObject(dc, font);
+    DrawTextW(
+        dc,
+        &mut w,
+        &mut r,
+        windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT(flags | DT_SINGLELINE.0 | 0x00000800), // DT_NOPREFIX
+    );
+    SelectObject(dc, old);
+}
+
+unsafe fn draw_hline(dc: HDC, x1: i32, x2: i32, y: i32, col: COLORREF) {
+    let br = CreateSolidBrush(col);
+    let r = RECT {
+        left: x1,
+        top: y,
+        right: x2,
+        bottom: y + 1,
+    };
+    FillRect(dc, &r, br);
+    let _ = DeleteObject(br);
+}
+
+unsafe fn draw_button(
+    dc: HDC,
+    r: RECT,
+    label: &str,
+    font: HFONT,
+    primary: bool,
+    rad: i32,
+) {
+    if primary {
+        fill_round_rect(dc, r, rad, C_WHITE, None);
+        draw_text_in(
+            dc,
+            label,
+            r,
+            font,
+            C_BLACK_TEXT,
+            DT_CENTER.0 | DT_VCENTER.0,
+        );
+    } else {
+        fill_round_rect(dc, r, rad, C_BTN, Some(C_BORDER_STRONG));
+        draw_text_in(dc, label, r, font, C_WHITE, DT_CENTER.0 | DT_VCENTER.0);
+    }
+}
+
+unsafe fn draw_toggle(dc: HDC, x: i32, y: i32, w: i32, h: i32, on: bool) {
+    let r = RECT {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    };
+    if on {
+        fill_round_rect(dc, r, h, C_WHITE, None);
+        let pad = (h / 6).max(2);
+        let kd = h - pad * 2;
+        let br = CreateSolidBrush(C_BLACK_TEXT);
+        let pen = CreatePen(PS_SOLID, 1, C_BLACK_TEXT);
+        let ob = SelectObject(dc, br);
+        let op = SelectObject(dc, pen);
+        let _ = Ellipse(dc, x + w - pad - kd, y + pad, x + w - pad, y + pad + kd);
+        SelectObject(dc, ob);
+        SelectObject(dc, op);
+        let _ = DeleteObject(br);
+        let _ = DeleteObject(pen);
+    } else {
+        fill_round_rect(dc, r, h, C_TOGGLE_OFF, Some(C_BORDER_STRONG));
+        let pad = (h / 6).max(2);
+        let kd = h - pad * 2;
+        let br = CreateSolidBrush(C_MUTED);
+        let pen = CreatePen(PS_SOLID, 1, C_MUTED);
+        let ob = SelectObject(dc, br);
+        let op = SelectObject(dc, pen);
+        let _ = Ellipse(dc, x + pad, y + pad, x + pad + kd, y + pad + kd);
+        SelectObject(dc, ob);
+        SelectObject(dc, op);
+        let _ = DeleteObject(br);
+        let _ = DeleteObject(pen);
+    }
+}
+
+unsafe fn paint_ui(hwnd: HWND, ui: &mut UiState) {
+    let mut ps = PAINTSTRUCT::default();
+    let dc = BeginPaint(hwnd, &mut ps);
+    let mut rc = RECT::default();
+    let _ = GetClientRect(hwnd, &mut rc);
+    let w = (rc.right - rc.left).max(1);
+    let h = (rc.bottom - rc.top).max(1);
+
+    let mem = CreateCompatibleDC(dc);
+    let bmp = CreateCompatibleBitmap(dc, w, h);
+    let old_bmp = SelectObject(mem, bmp);
+
+    let bg_br = CreateSolidBrush(C_BG);
+    FillRect(mem, &rc, bg_br);
+    let _ = DeleteObject(bg_br);
+
+    ui.hits.clear();
+    let pad = ui.s(20);
+    let tab_h = ui.s(46);
+
+    // Top tab bar background & divider
+    let bar_rc = RECT {
+        left: 0,
+        top: 0,
+        right: w,
+        bottom: tab_h,
+    };
+    let bar_br = CreateSolidBrush(C_SURFACE);
+    FillRect(mem, &bar_rc, bar_br);
+    let _ = DeleteObject(bar_br);
+    draw_hline(mem, 0, w, tab_h, C_DIVIDER);
+
+    let tabs = [
+        (ActiveTab::NowPlaying, "Now Playing", HitTarget::TabNowPlaying, 100),
+        (ActiveTab::Recent, "Recent", HitTarget::TabRecent, 74),
+        (ActiveTab::Settings, "Settings", HitTarget::TabSettings, 80),
+    ];
+    let mut tx = pad;
+    let ty = ui.s(9);
+    let th = ui.s(28);
+    for (t, label, hit, base_w) in tabs {
+        let tw = ui.s(base_w);
+        let tr = RECT {
+            left: tx,
+            top: ty,
+            right: tx + tw,
+            bottom: ty + th,
+        };
+        let active = ui.tab == t;
+        if active {
+            fill_round_rect(mem, tr, ui.s(6), C_TAB_ACTIVE, None);
+            draw_text_in(
+                mem,
+                label,
+                tr,
+                ui.font_small_bold,
+                C_WHITE,
+                DT_CENTER.0 | DT_VCENTER.0,
+            );
+        } else {
+            draw_text_in(
+                mem,
+                label,
+                tr,
+                ui.font_small,
+                C_MUTED,
+                DT_CENTER.0 | DT_VCENTER.0,
+            );
+        }
+        ui.hits.push(HitRegion {
+            rect: tr,
+            target: hit,
+        });
+        tx += tw + ui.s(8);
+    }
+
+    let content_top = tab_h + ui.s(22);
+
+    match ui.tab {
+        ActiveTab::NowPlaying => paint_now_playing(mem, ui, w, h, pad, content_top),
+        ActiveTab::Recent => paint_recent(mem, ui, w, h, pad, content_top),
+        ActiveTab::Settings => paint_settings(mem, ui, w, h, pad, content_top),
+    }
+
+    let _ = BitBlt(dc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, old_bmp);
+    let _ = DeleteObject(bmp);
+    let _ = DeleteDC(mem);
+    let _ = EndPaint(hwnd, &mut ps);
+}
+
+unsafe fn paint_now_playing(
+    dc: HDC,
+    ui: &mut UiState,
+    w: i32,
+    h: i32,
+    pad: i32,
+    top: i32,
+) {
+    let (has_pending, heading, badge_txt, file_name, meta_line, thumb_opt, is_missing, needs_conv, probe_err) = {
+        let st = ui.core.state.lock();
+        if let Some(ref p) = st.pending {
+            let fn_s = file_name_of(&p.path);
+            let fps_s = if (p.probe.fps - p.probe.fps.round()).abs() < 0.05 {
+                format!("{:.0} fps", p.probe.fps.round())
+            } else {
+                format!("{:.2} fps", p.probe.fps)
+            };
+            let meta = if p.probe.ok {
+                format!("{} × {} · {fps_s} · {}", p.probe.width, p.probe.height, p.probe.codec)
+            } else {
+                p.probe.error.clone().unwrap_or_else(|| "Unreadable file".to_string())
+            };
+            (
+                true,
+                "Pending preview",
+                "Pending preview",
+                fn_s,
+                meta,
+                p.thumbnail_path.clone(),
+                false,
+                p.probe.needs_conversion_recommended,
+                p.probe.error.clone(),
+            )
+        } else if let Some(ref vp) = st.config.video_path {
+            let fn_s = file_name_of(vp);
+            if st.missing_file {
+                (
+                    false,
+                    "Currently applied",
+                    "Missing",
+                    fn_s,
+                    "File moved or unavailable".to_string(),
+                    None,
+                    true,
+                    false,
+                    Some("File moved or unavailable".to_string()),
+                )
+            } else if let Some(ref p) = st.applied_probe {
+                let fps_s = if (p.fps - p.fps.round()).abs() < 0.05 {
+                    format!("{:.0} fps", p.fps.round())
+                } else {
+                    format!("{:.2} fps", p.fps)
+                };
+                let meta = format!("{} × {} · {fps_s} · {}", p.width, p.height, p.codec);
+                (
+                    false,
+                    "Currently applied",
+                    "Applied",
+                    fn_s,
+                    meta,
+                    st.applied_thumb.clone(),
+                    false,
+                    p.needs_conversion_recommended,
+                    None,
+                )
+            } else {
+                (
+                    false,
+                    "Currently applied",
+                    "Applied",
+                    fn_s,
+                    String::new(),
+                    st.applied_thumb.clone(),
+                    false,
+                    false,
+                    None,
+                )
+            }
+        } else {
+            (
+                false,
+                "Currently applied",
+                "",
+                "No wallpaper selected".to_string(),
+                "Choose a local video file to preview and apply.".to_string(),
+                None,
+                false,
+                false,
+                None,
+            )
+        }
+    };
+
+    // Header row
+    let choose_w = ui.s(112);
+    let choose_h = ui.s(30);
+    let choose_r = RECT {
+        left: w - pad - choose_w,
+        top: top - ui.s(2),
+        right: w - pad,
+        bottom: top - ui.s(2) + choose_h,
+    };
+    draw_text_in(
+        dc,
+        heading,
+        RECT {
+            left: pad,
+            top: top - ui.s(4),
+            right: choose_r.left - ui.s(12),
+            bottom: top + ui.s(28),
+        },
+        ui.font_title,
+        C_WHITE,
+        DT_LEFT.0 | DT_VCENTER.0,
+    );
+    draw_button(
+        dc,
+        choose_r,
+        if is_missing { "Locate" } else { "Choose video" },
+        ui.font_small,
+        false,
+        ui.s(6),
+    );
+    ui.hits.push(HitRegion {
+        rect: choose_r,
+        target: HitTarget::ChooseVideo,
+    });
+
+    // 16:9 Preview Card
+    let pv_top = top + ui.s(40);
+    let pv_w = w - pad * 2;
+    let pv_h = ((pv_w as f32) * 9.0 / 16.0).round() as i32;
+    let max_pv_h = h - pv_top - ui.s(168);
+    let pv_h = pv_h.min(max_pv_h).max(ui.s(120));
+    let pv_r = RECT {
+        left: pad,
+        top: pv_top,
+        right: pad + pv_w,
+        bottom: pv_top + pv_h,
+    };
+    fill_round_rect(dc, pv_r, ui.s(8), C_MISSING_BG, Some(C_BORDER));
+
+    let drew_live = if ui.preview_player.running {
+        ui.preview_player
+            .draw_latest(dc, pv_r.left + 1, pv_r.top + 1, pv_w - 2, pv_h - 2)
+    } else {
+        false
+    };
+    if !drew_live {
+        if let Some(ref tp) = thumb_opt {
+            if let Some(hbmp) = ui.get_thumb(tp) {
+                draw_hbitmap_fit(dc, hbmp, pv_r.left + 1, pv_r.top + 1, pv_w - 2, pv_h - 2);
+            }
+        } else if is_missing {
+            draw_text_in(dc, "Missing", pv_r, ui.font_heading, C_MUTED, DT_CENTER.0 | DT_VCENTER.0);
+        } else if let Some(ref e) = probe_err {
+            draw_text_in(dc, e, pv_r, ui.font_small, C_ERR_TEXT, DT_CENTER.0 | DT_VCENTER.0 | DT_END_ELLIPSIS.0);
+        } else {
+            draw_text_in(
+                dc,
+                "No video preview",
+                pv_r,
+                ui.font_body,
+                C_MUTED,
+                DT_CENTER.0 | DT_VCENTER.0,
+            );
+        }
+    }
+
+    // Top-left badge ("Applied" / "Pending preview" / "Missing")
+    if !badge_txt.is_empty() {
+        let bw = ui.s(if has_pending { 112 } else { 66 });
+        let bh = ui.s(22);
+        let br = RECT {
+            left: pv_r.left + ui.s(10),
+            top: pv_r.top + ui.s(10),
+            right: pv_r.left + ui.s(10) + bw,
+            bottom: pv_r.top + ui.s(10) + bh,
+        };
+        fill_round_rect(dc, br, ui.s(5), C_BADGE, Some(C_BORDER_STRONG));
+        draw_text_in(dc, badge_txt, br, ui.font_small_bold, C_WHITE, DT_CENTER.0 | DT_VCENTER.0);
+    }
+
+    // Optional explicit Play/Stop preview button in bottom-right of preview card
+    let can_preview = (has_pending || ui.core.state.lock().config.video_path.is_some()) && !is_missing;
+    if can_preview {
+        let pb_w = ui.s(92);
+        let pb_h = ui.s(24);
+        let pb_r = RECT {
+            left: pv_r.right - pb_w - ui.s(10),
+            top: pv_r.bottom - pb_h - ui.s(10),
+            right: pv_r.right - ui.s(10),
+            bottom: pv_r.bottom - ui.s(10),
+        };
+        fill_round_rect(dc, pb_r, ui.s(5), C_BADGE, Some(C_BORDER_STRONG));
+        draw_text_in(
+            dc,
+            if ui.preview_player.running {
+                "Stop preview"
+            } else {
+                "Play preview"
+            },
+            pb_r,
+            ui.font_small,
+            C_WHITE,
+            DT_CENTER.0 | DT_VCENTER.0,
+        );
+        ui.hits.push(HitRegion {
+            rect: pb_r,
+            target: HitTarget::PreviewPlayToggle,
+        });
+    }
+
+    // Filename & resolution/fps metadata
+    let my = pv_r.bottom + ui.s(14);
+    draw_text_in(
+        dc,
+        &file_name,
+        RECT {
+            left: pad,
+            top: my,
+            right: w - pad,
+            bottom: my + ui.s(22),
+        },
+        ui.font_body_bold,
+        C_WHITE,
+        DT_LEFT.0 | DT_VCENTER.0 | DT_END_ELLIPSIS.0,
+    );
+    draw_text_in(
+        dc,
+        &meta_line,
+        RECT {
+            left: pad,
+            top: my + ui.s(21),
+            right: w - pad,
+            bottom: my + ui.s(40),
+        },
+        ui.font_small,
+        if probe_err.is_some() && !is_missing {
+            C_ERR_TEXT
+        } else {
+            C_MUTED
+        },
+        DT_LEFT.0 | DT_VCENTER.0 | DT_END_ELLIPSIS.0,
+    );
+
+    // Optional conversion row if recommended or running
+    let conv = ui.core.converter.snapshot();
+    let mut slider_y = my + ui.s(54);
+    if needs_conv || conv.running {
+        let cr = RECT {
+            left: pad,
+            top: slider_y,
+            right: w - pad,
+            bottom: slider_y + ui.s(28),
+        };
+        fill_round_rect(dc, cr, ui.s(6), C_CARD, Some(C_BORDER));
+        if conv.running {
+            let txt = format!("Converting compatible copy… {:.0}% ({})", conv.progress, conv.encoder);
+            draw_text_in(
+                dc,
+                &txt,
+                RECT {
+                    left: cr.left + ui.s(10),
+                    top: cr.top,
+                    right: cr.right - ui.s(82),
+                    bottom: cr.bottom,
+                },
+                ui.font_small,
+                C_WHITE,
+                DT_LEFT.0 | DT_VCENTER.0,
+            );
+            let cancel_r = RECT {
+                left: cr.right - ui.s(74),
+                top: cr.top + ui.s(3),
+                right: cr.right - ui.s(4),
+                bottom: cr.bottom - ui.s(3),
+            };
+            draw_button(dc, cancel_r, "Cancel", ui.font_small, false, ui.s(4));
+            ui.hits.push(HitRegion {
+                rect: cancel_r,
+                target: HitTarget::CancelConvert,
+            });
+            // Progress bar along bottom edge
+            let pbw = ((cr.right - cr.left - 4) as f32 * (conv.progress / 100.0).clamp(0.0, 1.0)) as i32;
+            let pbr = CreateSolidBrush(C_WHITE);
+            FillRect(
+                dc,
+                &RECT {
+                    left: cr.left + 2,
+                    top: cr.bottom - ui.s(3),
+                    right: cr.left + 2 + pbw,
+                    bottom: cr.bottom - 1,
+                },
+                pbr,
+            );
+            let _ = DeleteObject(pbr);
+        } else {
+            draw_text_in(
+                dc,
+                "Compatible H.264 copy recommended for smooth hardware playback.",
+                RECT {
+                    left: cr.left + ui.s(10),
+                    top: cr.top,
+                    right: cr.right - ui.s(110),
+                    bottom: cr.bottom,
+                },
+                ui.font_small,
+                C_MUTED,
+                DT_LEFT.0 | DT_VCENTER.0 | DT_END_ELLIPSIS.0,
+            );
+            let btn_r = RECT {
+                left: cr.right - ui.s(102),
+                top: cr.top + ui.s(3),
+                right: cr.right - ui.s(4),
+                bottom: cr.bottom - ui.s(3),
+            };
+            draw_button(dc, btn_r, "Convert copy", ui.font_small, false, ui.s(4));
+            ui.hits.push(HitRegion {
+                rect: btn_r,
+                target: HitTarget::ConvertCopy,
+            });
+        }
+        slider_y += ui.s(38);
+    }
+
+    // Trim slider (00:00  |========|  00:12)
+    let (ts, te, dur) = ui.active_trim();
+    let label_w = ui.s(44);
+    draw_text_in(
+        dc,
+        &fmt_mmss(ts),
+        RECT {
+            left: pad,
+            top: slider_y,
+            right: pad + label_w,
+            bottom: slider_y + ui.s(20),
+        },
+        ui.font_small,
+        C_MUTED,
+        DT_LEFT.0 | DT_VCENTER.0,
+    );
+    draw_text_in(
+        dc,
+        &fmt_mmss(if dur > 0.0 { te } else { 0.0 }),
+        RECT {
+            left: w - pad - label_w,
+            top: slider_y,
+            right: w - pad,
+            bottom: slider_y + ui.s(20),
+        },
+        ui.font_small,
+        C_MUTED,
+        DT_CENTER.0 | DT_VCENTER.0,
+    );
+
+    let track_l = pad + label_w + ui.s(6);
+    let track_r = w - pad - label_w - ui.s(6);
+    let track_cy = slider_y + ui.s(10);
+    let track_w = (track_r - track_l).max(1);
+    ui.trim_track_rect = RECT {
+        left: track_l,
+        top: track_cy - ui.s(10),
+        right: track_r,
+        bottom: track_cy + ui.s(10),
+    };
+
+    let tbr = CreateSolidBrush(C_TRACK);
+    FillRect(
+        dc,
+        &RECT {
+            left: track_l,
+            top: track_cy - ui.s(1),
+            right: track_r,
+            bottom: track_cy + ui.s(1),
+        },
+        tbr,
+    );
+    let _ = DeleteObject(tbr);
+
+    let (f0, f1) = if dur > 0.05 {
+        ((ts / dur).clamp(0.0, 1.0), (te / dur).clamp(0.0, 1.0))
+    } else {
+        (0.0, 1.0)
+    };
+    let hx0 = track_l + (track_w as f64 * f0) as i32;
+    let hx1 = track_l + (track_w as f64 * f1) as i32;
+
+    let abr = CreateSolidBrush(C_WHITE);
+    FillRect(
+        dc,
+        &RECT {
+            left: hx0,
+            top: track_cy - ui.s(1),
+            right: hx1,
+            bottom: track_cy + ui.s(2),
+        },
+        abr,
+    );
+    let _ = DeleteObject(abr);
+
+    let hw = ui.s(3);
+    let hh = ui.s(8);
+    let h0_rc = RECT {
+        left: hx0 - hw,
+        top: track_cy - hh,
+        right: hx0 + hw,
+        bottom: track_cy + hh,
+    };
+    let h1_rc = RECT {
+        left: hx1 - hw,
+        top: track_cy - hh,
+        right: hx1 + hw,
+        bottom: track_cy + hh,
+    };
+    fill_round_rect(dc, h0_rc, ui.s(2), C_WHITE, None);
+    fill_round_rect(dc, h1_rc, ui.s(2), C_WHITE, None);
+    ui.hits.push(HitRegion {
+        rect: RECT {
+            left: h0_rc.left - ui.s(6),
+            top: h0_rc.top - ui.s(6),
+            right: h0_rc.right + ui.s(6),
+            bottom: h0_rc.bottom + ui.s(6),
+        },
+        target: HitTarget::TrimStartHandle,
+    });
+    ui.hits.push(HitRegion {
+        rect: RECT {
+            left: h1_rc.left - ui.s(6),
+            top: h1_rc.top - ui.s(6),
+            right: h1_rc.right + ui.s(6),
+            bottom: h1_rc.bottom + ui.s(6),
+        },
+        target: HitTarget::TrimEndHandle,
+    });
+
+    // Bottom action row
+    let bot_y = h - pad - ui.s(34);
+    let apply_w = ui.s(132);
+    let pause_w = ui.s(80);
+    let bh = ui.s(34);
+
+    let apply_r = RECT {
+        left: w - pad - apply_w,
+        top: bot_y,
+        right: w - pad,
+        bottom: bot_y + bh,
+    };
+    let pause_r = RECT {
+        left: apply_r.left - ui.s(10) - pause_w,
+        top: bot_y,
+        right: apply_r.left - ui.s(10),
+        bottom: bot_y + bh,
+    };
+
+    let rt_status = ui.core.runtime_status_text();
+    draw_text_in(
+        dc,
+        &rt_status,
+        RECT {
+            left: pad,
+            top: bot_y,
+            right: pause_r.left - ui.s(12),
+            bottom: bot_y + bh,
+        },
+        ui.font_small,
+        C_MUTED,
+        DT_LEFT.0 | DT_VCENTER.0 | DT_END_ELLIPSIS.0,
+    );
+
+    let manual_paused = ui.core.state.lock().manual_paused;
+    draw_button(
+        dc,
+        pause_r,
+        if manual_paused { "Resume" } else { "Pause" },
+        ui.font_small,
+        false,
+        ui.s(6),
+    );
+    draw_button(dc, apply_r, "Apply wallpaper", ui.font_small_bold, true, ui.s(6));
+    ui.hits.push(HitRegion {
+        rect: pause_r,
+        target: HitTarget::PauseResume,
+    });
+    ui.hits.push(HitRegion {
+        rect: apply_r,
+        target: HitTarget::ApplyWallpaper,
+    });
+}
+
+unsafe fn paint_recent(dc: HDC, ui: &mut UiState, w: i32, h: i32, pad: i32, top: i32) {
+    draw_text_in(
+        dc,
+        "Recent wallpapers",
+        RECT {
+            left: pad,
+            top: top - ui.s(4),
+            right: w - pad,
+            bottom: top + ui.s(26),
+        },
+        ui.font_title,
+        C_WHITE,
+        DT_LEFT.0 | DT_VCENTER.0,
+    );
+    draw_text_in(
+        dc,
+        "Pick a recent video to preview it.",
+        RECT {
+            left: pad,
+            top: top + ui.s(26),
+            right: w - pad,
+            bottom: top + ui.s(46),
+        },
+        ui.font_small,
+        C_MUTED,
+        DT_LEFT.0 | DT_VCENTER.0,
+    );
+
+    let (items, applied_path): (Vec<RecentItem>, Option<String>) = {
+        let st = ui.core.state.lock();
+        (st.config.recent.clone(), st.config.video_path.clone())
+    };
+
+    let list_top = top + ui.s(58);
+    let footer_h = ui.s(60);
+    let list_bottom = h - footer_h;
+
+    if items.is_empty() {
+        draw_text_in(
+            dc,
+            "No recent wallpapers yet. Choose a video in Now Playing.",
+            RECT {
+                left: pad,
+                top: list_top,
+                right: w - pad,
+                bottom: list_bottom,
+            },
+            ui.font_body,
+            C_MUTED,
+            DT_CENTER.0 | DT_VCENTER.0,
+        );
+    } else {
+        let card_h = ui.s(82);
+        let gap = ui.s(12);
+        let mut cy = list_top - ui.scroll_y;
+        for (idx, item) in items.iter().enumerate() {
+            if cy + card_h < list_top || cy > list_bottom {
+                cy += card_h + gap;
+                continue;
+            }
+            let cr = RECT {
+                left: pad,
+                top: cy,
+                right: w - pad,
+                bottom: cy + card_h,
+            };
+            fill_round_rect(dc, cr, ui.s(8), C_CARD, Some(C_BORDER));
+
+            let exists = Path::new(&item.path).is_file();
+            let is_applied = applied_path
+                .as_deref()
+                .map(|a| a.eq_ignore_ascii_case(&item.path))
+                .unwrap_or(false);
+
+            // Thumbnail box
+            let th_h = card_h - ui.s(20);
+            let th_w = ((th_h as f32) * 16.0 / 9.0).round() as i32;
+            let tr = RECT {
+                left: cr.left + ui.s(12),
+                top: cr.top + ui.s(10),
+                right: cr.left + ui.s(12) + th_w,
+                bottom: cr.top + ui.s(10) + th_h,
+            };
+            fill_round_rect(dc, tr, ui.s(4), C_MISSING_BG, Some(C_BORDER));
+            if exists {
+                if let Some(ref tp) = item.thumbnail_path {
+                    if let Some(hbmp) = ui.get_thumb(tp) {
+                        draw_hbitmap_fit(dc, hbmp, tr.left + 1, tr.top + 1, th_w - 2, th_h - 2);
+                    }
+                }
+            } else {
+                draw_text_in(dc, "Missing", tr, ui.font_small, C_MUTED, DT_CENTER.0 | DT_VCENTER.0);
+            }
+
+            // Right button
+            let bw = ui.s(86);
+            let bh = ui.s(30);
+            let br = RECT {
+                left: cr.right - bw - ui.s(14),
+                top: cr.top + (card_h - bh) / 2,
+                right: cr.right - ui.s(14),
+                bottom: cr.top + (card_h - bh) / 2 + bh,
+            };
+            let btn_lbl = if !exists {
+                "Locate"
+            } else if is_applied {
+                "Applied"
+            } else {
+                "Preview"
+            };
+            draw_button(dc, br, btn_lbl, ui.font_small, false, ui.s(6));
+            ui.hits.push(HitRegion {
+                rect: br,
+                target: HitTarget::RecentRowBtn(idx),
+            });
+
+            // Name & metadata
+            let tx = tr.right + ui.s(14);
+            let tw_max = br.left - ui.s(12);
+            draw_text_in(
+                dc,
+                &item.file_name,
+                RECT {
+                    left: tx,
+                    top: cr.top + ui.s(18),
+                    right: tw_max,
+                    bottom: cr.top + ui.s(40),
+                },
+                ui.font_body_bold,
+                C_WHITE,
+                DT_LEFT.0 | DT_VCENTER.0 | DT_END_ELLIPSIS.0,
+            );
+            let sub = if exists {
+                item.summary_meta()
+            } else {
+                "File moved or unavailable".to_string()
+            };
+            draw_text_in(
+                dc,
+                &sub,
+                RECT {
+                    left: tx,
+                    top: cr.top + ui.s(42),
+                    right: tw_max,
+                    bottom: cr.top + ui.s(62),
+                },
+                ui.font_small,
+                C_MUTED,
+                DT_LEFT.0 | DT_VCENTER.0 | DT_END_ELLIPSIS.0,
+            );
+
+            cy += card_h + gap;
+        }
+    }
+
+    // Footer divider & clear history
+    let div_y = h - footer_h;
+    draw_hline(dc, pad, w - pad, div_y, C_DIVIDER);
+    let count_lbl = match items.len() {
+        1 => "1 recent video".to_string(),
+        n => format!("{n} recent videos"),
+    };
+    draw_text_in(
+        dc,
+        &count_lbl,
+        RECT {
+            left: pad,
+            top: div_y + ui.s(14),
+            right: w - pad - ui.s(130),
+            bottom: h - ui.s(12),
+        },
+        ui.font_small,
+        C_MUTED,
+        DT_LEFT.0 | DT_VCENTER.0,
+    );
+    let clr_w = ui.s(114);
+    let clr_h = ui.s(30);
+    let clr_r = RECT {
+        left: w - pad - clr_w,
+        top: div_y + (footer_h - clr_h) / 2,
+        right: w - pad,
+        bottom: div_y + (footer_h - clr_h) / 2 + clr_h,
+    };
+    draw_button(dc, clr_r, "Clear history", ui.font_small, false, ui.s(6));
+    ui.hits.push(HitRegion {
+        rect: clr_r,
+        target: HitTarget::ClearHistory,
+    });
+}
+
+unsafe fn paint_settings(dc: HDC, ui: &mut UiState, w: i32, h: i32, pad: i32, top: i32) {
+    draw_text_in(
+        dc,
+        "Settings",
+        RECT {
+            left: pad,
+            top: top - ui.s(4),
+            right: w - pad,
+            bottom: top + ui.s(28),
+        },
+        ui.font_title,
+        C_WHITE,
+        DT_LEFT.0 | DT_VCENTER.0,
+    );
+    draw_text_in(
+        dc,
+        "Playback",
+        RECT {
+            left: pad,
+            top: top + ui.s(32),
+            right: w - pad,
+            bottom: top + ui.s(54),
+        },
+        ui.font_small_bold,
+        C_MUTED,
+        DT_LEFT.0 | DT_VCENTER.0,
+    );
+
+    let (pause_app, pause_lock, start_win, fit_mode, api_bind) = {
+        let st = ui.core.state.lock();
+        (
+            st.config.pause_when_app_in_front,
+            st.config.pause_on_lock_or_sleep,
+            st.config.start_with_windows,
+            st.config.fit_mode,
+            st.api_bind.clone(),
+        )
+    };
+
+    let tw = ui.s(44);
+    let th = ui.s(24);
+    let row_h = ui.s(76);
+    let mut y = top + ui.s(66);
+
+    let rows = [
+        (
+            "Pause when an app is in front",
+            "Stops video decoding until you return to the desktop.",
+            pause_app,
+            HitTarget::TogglePauseApp,
+        ),
+        (
+            "Pause on lock or sleep",
+            "Keeps playback stopped while you're away.",
+            pause_lock,
+            HitTarget::TogglePauseLock,
+        ),
+        (
+            "Start with Windows",
+            "Restores the last wallpaper at sign-in.",
+            start_win,
+            HitTarget::ToggleStartWindows,
+        ),
+    ];
+
+    for (title, sub, on, hit) in rows {
+        draw_text_in(
+            dc,
+            title,
+            RECT {
+                left: pad,
+                top: y + ui.s(8),
+                right: w - pad - tw - ui.s(20),
+                bottom: y + ui.s(32),
+            },
+            ui.font_body_bold,
+            C_WHITE,
+            DT_LEFT.0 | DT_VCENTER.0,
+        );
+        draw_text_in(
+            dc,
+            sub,
+            RECT {
+                left: pad,
+                top: y + ui.s(32),
+                right: w - pad - tw - ui.s(20),
+                bottom: y + ui.s(54),
+            },
+            ui.font_small,
+            C_MUTED,
+            DT_LEFT.0 | DT_VCENTER.0,
+        );
+        let tx = w - pad - tw;
+        let ty = y + (row_h - th) / 2 - ui.s(4);
+        draw_toggle(dc, tx, ty, tw, th, on);
+        ui.hits.push(HitRegion {
+            rect: RECT {
+                left: tx - ui.s(6),
+                top: ty - ui.s(6),
+                right: tx + tw + ui.s(6),
+                bottom: ty + th + ui.s(6),
+            },
+            target: hit,
+        });
+        draw_hline(dc, pad, w - pad, y + row_h - ui.s(4), C_DIVIDER);
+        y += row_h;
+    }
+
+    // Display Fit / Fill row
+    draw_text_in(
+        dc,
+        "Display",
+        RECT {
+            left: pad,
+            top: y + ui.s(8),
+            right: w - pad - ui.s(120),
+            bottom: y + ui.s(32),
+        },
+        ui.font_body_bold,
+        C_WHITE,
+        DT_LEFT.0 | DT_VCENTER.0,
+    );
+    draw_text_in(
+        dc,
+        "Default fit for newly selected wallpapers.",
+        RECT {
+            left: pad,
+            top: y + ui.s(32),
+            right: w - pad - ui.s(120),
+            bottom: y + ui.s(54),
+        },
+        ui.font_small,
+        C_MUTED,
+        DT_LEFT.0 | DT_VCENTER.0,
+    );
+    let fw = ui.s(92);
+    let fh = ui.s(30);
+    let fr = RECT {
+        left: w - pad - fw,
+        top: y + (row_h - fh) / 2 - ui.s(4),
+        right: w - pad,
+        bottom: y + (row_h - fh) / 2 - ui.s(4) + fh,
+    };
+    draw_button(
+        dc,
+        fr,
+        fit_mode.display_label(),
+        ui.font_small_bold,
+        false,
+        ui.s(6),
+    );
+    ui.hits.push(HitRegion {
+        rect: fr,
+        target: HitTarget::ToggleFitFill,
+    });
+    draw_hline(dc, pad, w - pad, y + row_h - ui.s(4), C_DIVIDER);
+
+    // Footer
+    let div_y = h - ui.s(56);
+    draw_hline(dc, pad, w - pad, div_y, C_DIVIDER);
+    draw_text_in(
+        dc,
+        "Settings saved automatically",
+        RECT {
+            left: pad,
+            top: div_y + ui.s(12),
+            right: w / 2,
+            bottom: h - ui.s(12),
+        },
+        ui.font_small,
+        C_MUTED,
+        DT_LEFT.0 | DT_VCENTER.0,
+    );
+    draw_text_in(
+        dc,
+        &format!("API: {api_bind}"),
+        RECT {
+            left: w / 2,
+            top: div_y + ui.s(12),
+            right: w - pad,
+            bottom: h - ui.s(12),
+        },
+        ui.font_small,
+        C_MUTED,
+        0x00000002 | DT_VCENTER.0, // DT_RIGHT | DT_VCENTER
+    );
+}
+
+fn open_file_dialog(owner: HWND) -> Option<String> {
+    unsafe {
+        let mut buf = vec![0u16; 4096];
+        let mut f = wide_null(
+            "Video Files (*.mp4;*.mkv;*.webm;*.mov;*.avi)\0*.mp4;*.mkv;*.webm;*.mov;*.avi\0All Files (*.*)\0*.*\0",
+        );
+        f.push(0);
+        let title = wide_null("Choose Wallpaper Video");
+        let mut ofn = OPENFILENAMEW::default();
+        ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+        ofn.hwndOwner = owner;
+        ofn.lpstrFilter = PCWSTR(f.as_ptr());
+        ofn.lpstrFile = windows::core::PWSTR(buf.as_mut_ptr());
+        ofn.nMaxFile = buf.len() as u32;
+        ofn.lpstrTitle = PCWSTR(title.as_ptr());
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
+        if GetOpenFileNameW(&mut ofn).as_bool() {
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            Some(String::from_utf16_lossy(&buf[..end]))
+        } else {
+            None
+        }
+    }
+}
+
+fn update_trim_from_x(ui: &mut UiState, x: i32, which: HitTarget) {
+    let dur = ui.active_display_duration();
+    let w = (ui.trim_track_rect.right - ui.trim_track_rect.left).max(1) as f64;
+    let frac = ((x - ui.trim_track_rect.left) as f64 / w).clamp(0.0, 1.0);
+    let t = frac * dur;
+
+    let mut st = ui.core.state.lock();
+    if let Some(ref mut p) = st.pending {
+        let cur_e = p.trim_end_sec.unwrap_or(dur);
+        match which {
+            HitTarget::TrimStartHandle => {
+                p.trim_start_sec = t.min((cur_e - 0.2).max(0.0));
+            }
+            HitTarget::TrimEndHandle => {
+                p.trim_end_sec = Some(t.max((p.trim_start_sec + 0.2).min(dur)));
+            }
+            _ => {}
+        }
+    } else {
+        let cur_e = st.config.trim_end_sec.unwrap_or(dur);
+        match which {
+            HitTarget::TrimStartHandle => {
+                st.config.trim_start_sec = t.min((cur_e - 0.2).max(0.0));
+            }
+            HitTarget::TrimEndHandle => {
+                st.config.trim_end_sec = Some(t.max((st.config.trim_start_sec + 0.2).min(dur)));
+            }
+            _ => {}
+        }
+        let (ts, te) = (st.config.trim_start_sec, st.config.trim_end_sec);
+        let _ = save_config(&st.config);
+        drop(st);
+        if let Some(ref r) = *ui.core.renderer.lock() {
+            r.send(RenderCmd::SetTrim { start: ts, end: te });
+        }
+    }
+}
+
+fn handle_click(hwnd: HWND, ui: &mut UiState, target: HitTarget) {
+    match target {
+        HitTarget::TabNowPlaying => {
+            ui.tab = ActiveTab::NowPlaying;
+            ui.scroll_y = 0;
+        }
+        HitTarget::TabRecent => {
+            ui.preview_player.stop();
+            ui.tab = ActiveTab::Recent;
+            ui.scroll_y = 0;
+        }
+        HitTarget::TabSettings => {
+            ui.preview_player.stop();
+            ui.tab = ActiveTab::Settings;
+            ui.scroll_y = 0;
+        }
+        HitTarget::ChooseVideo => {
+            ui.preview_player.stop();
+            if let Some(selected) = open_file_dialog(hwnd) {
+                let _ = ui.core.select_pending_preview(selected);
+            }
+        }
+        HitTarget::PreviewPlayToggle => {
+            if ui.preview_player.running {
+                ui.preview_player.stop();
+            } else {
+                let (path_opt, ts, te) = {
+                    let st = ui.core.state.lock();
+                    if let Some(ref p) = st.pending {
+                        (Some(p.path.clone()), p.trim_start_sec, p.trim_end_sec)
+                    } else {
+                        (
+                            st.config.effective_playback_path().map(str::to_string),
+                            st.config.trim_start_sec,
+                            st.config.trim_end_sec,
+                        )
+                    }
+                };
+                if let Some(path) = path_opt {
+                    let hval = hwnd.0 as isize;
+                    ui.preview_player.start(path, ts, te, move || unsafe {
+                        let _ = PostMessageW(
+                            HWND(hval as *mut _),
+                            WM_PREVIEW_FRAME,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    });
+                }
+            }
+        }
+        HitTarget::PauseResume => {
+            {
+                let mut st = ui.core.state.lock();
+                st.manual_paused = !st.manual_paused;
+                st.config.paused = st.manual_paused;
+                let _ = save_config(&st.config);
+            }
+            ui.core.apply_pause_state();
+        }
+        HitTarget::ApplyWallpaper => {
+            ui.preview_player.stop();
+            let pending_opt = ui.core.state.lock().pending.clone();
+            let (path, ts, te, fm) = if let Some(p) = pending_opt {
+                (
+                    Some(p.path),
+                    p.trim_start_sec,
+                    p.trim_end_sec,
+                    ui.core.state.lock().config.fit_mode,
+                )
+            } else {
+                let st = ui.core.state.lock();
+                (
+                    st.config.video_path.clone(),
+                    st.config.trim_start_sec,
+                    st.config.trim_end_sec,
+                    st.config.fit_mode,
+                )
+            };
+            if let Some(p) = path {
+                let _ = ui.core.load_wallpaper_internal(p, ts, te, fm, true, true);
+            }
+        }
+        HitTarget::ConvertCopy => {
+            let src_opt = {
+                let st = ui.core.state.lock();
+                st.pending
+                    .as_ref()
+                    .map(|p| (p.path.clone(), p.probe.duration_sec))
+                    .or_else(|| {
+                        st.config
+                            .video_path
+                            .clone()
+                            .zip(st.applied_probe.as_ref().map(|p| p.duration_sec))
+                    })
+            };
+            if let Some((src, dur)) = src_opt {
+                let core_done = Arc::clone(&ui.core);
+                let _ = ui.core.converter.start(
+                    src,
+                    dur,
+                    Some(Box::new(move |res| {
+                        if let Ok(cached_path) = res {
+                            let (ts, te, fm) = {
+                                let mut st = core_done.state.lock();
+                                st.config.cached_playback_path = Some(cached_path.clone());
+                                let _ = save_config(&st.config);
+                                (
+                                    st.config.trim_start_sec,
+                                    st.config.trim_end_sec,
+                                    st.config.fit_mode,
+                                )
+                            };
+                            let _ = core_done
+                                .load_wallpaper_internal(cached_path, ts, te, fm, false, false);
+                        }
+                        let uih = HWND(*core_done.ui_hwnd.lock() as *mut _);
+                        if !uih.0.is_null() {
+                            unsafe {
+                                let _ = PostMessageW(uih, WM_API_SYNC, WPARAM(0), LPARAM(0));
+                            }
+                        }
+                    })),
+                );
+            }
+        }
+        HitTarget::CancelConvert => {
+            ui.core.converter.cancel();
+        }
+        HitTarget::RecentRowBtn(idx) => {
+            let item_opt = ui.core.state.lock().config.recent.get(idx).cloned();
+            if let Some(item) = item_opt {
+                if !Path::new(&item.path).is_file() {
+                    // Locate moved file and update history entry without destroying settings.
+                    if let Some(new_path) = open_file_dialog(hwnd) {
+                        let _ = ui.core.select_pending_preview(new_path);
+                        ui.tab = ActiveTab::NowPlaying;
+                    }
+                } else {
+                    let _ = ui.core.select_pending_preview(item.path);
+                    ui.tab = ActiveTab::NowPlaying;
+                }
+            }
+        }
+        HitTarget::ClearHistory => {
+            // Never deletes video files and never unsets the active wallpaper.
+            ui.core.state.lock().config.clear_recent_history();
+            let cfg = ui.core.state.lock().config.clone();
+            let _ = save_config(&cfg);
+            ui.clear_thumb_bitmaps();
+            clear_thumbnail_cache();
+        }
+        HitTarget::TogglePauseApp => {
+            {
+                let mut st = ui.core.state.lock();
+                st.config.pause_when_app_in_front = !st.config.pause_when_app_in_front;
+                let _ = save_config(&st.config);
+            }
+            ui.core.apply_pause_state();
+        }
+        HitTarget::TogglePauseLock => {
+            {
+                let mut st = ui.core.state.lock();
+                st.config.pause_on_lock_or_sleep = !st.config.pause_on_lock_or_sleep;
+                let _ = save_config(&st.config);
+            }
+            ui.core.apply_pause_state();
+        }
+        HitTarget::ToggleStartWindows => {
+            let next = !ui.core.state.lock().config.start_with_windows;
+            if set_start_with_windows(next).is_ok() {
+                let mut st = ui.core.state.lock();
+                st.config.start_with_windows = next;
+                let _ = save_config(&st.config);
+            }
+        }
+        HitTarget::ToggleFitFill => {
+            let fm = {
+                let mut st = ui.core.state.lock();
+                st.config.fit_mode = st.config.fit_mode.toggle();
+                let _ = save_config(&st.config);
+                st.config.fit_mode
+            };
+            if let Some(ref r) = *ui.core.renderer.lock() {
+                r.send(RenderCmd::SetFitMode(fm));
+            }
+        }
+        HitTarget::TrimStartHandle | HitTarget::TrimEndHandle => {}
+    }
+    unsafe {
+        let _ = InvalidateRect(hwnd, None, false);
+    }
+}
+
+unsafe extern "system" fn wallpaper_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_NCHITTEST => LRESULT(-1),     // HTTRANSPARENT
+        WM_MOUSEACTIVATE => LRESULT(3),  // MA_NOACTIVATE
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe extern "system" fn ui_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
+        hwnd,
+        windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+    ) as *mut UiState;
+
+    if msg == WM_CREATE {
+        let cs = &*(lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW);
+        let ui_ptr = cs.lpCreateParams as *mut UiState;
+        windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+            hwnd,
+            windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+            ui_ptr as isize,
+        );
+        let ui = &mut *ui_ptr;
+        ui.dpi = GetDpiForWindow(hwnd).max(96);
+        ui.font_title = make_font("Segoe UI", ui.s(26), 600);
+        ui.font_heading = make_font("Segoe UI", ui.s(18), 600);
+        ui.font_body = make_font("Segoe UI", ui.s(14), 400);
+        ui.font_body_bold = make_font("Segoe UI", ui.s(14), 600);
+        ui.font_small = make_font("Segoe UI", ui.s(13), 400);
+        ui.font_small_bold = make_font("Segoe UI", ui.s(13), 600);
+
+        // Enable Windows 11 dark title bar (matte black aesthetic).
+        let dark: i32 = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark as *const _ as *const _,
+            std::mem::size_of::<i32>() as u32,
+        );
+
+        let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
+        // Event-driven foreground monitor (zero polling!).
+        ui._fg_monitor = Some(ForegroundMonitor::start(hwnd));
+        return LRESULT(0);
+    }
+
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let ui = &mut *ptr;
+
+    if msg == ui.core.taskbar_created_msg && msg != 0 {
+        let _ = add_tray_icon(hwnd, "Driftframe");
+        ui.core.state.lock().recovery_attempts = 0;
+        SetTimer(hwnd, TIMER_RECOVER_ID, 800, None);
+        return LRESULT(0);
+    }
+
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            paint_ui(hwnd, ui);
+            LRESULT(0)
+        }
+        WM_ACTIVATEAPP => {
+            // Immediate foreground transition notification for our own window.
+            ui.core.refresh_foreground_state();
+            let active = wparam.0 != 0;
+            if !active {
+                ui.preview_player.stop();
+            }
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+        WM_FOREGROUND_CHANGED => {
+            ui.core.refresh_foreground_state();
+            LRESULT(0)
+        }
+        WM_PREVIEW_FRAME => {
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+        WM_API_SYNC => {
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+        WM_SHOW_UI => {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = SetForegroundWindow(hwnd);
+            SetTimer(hwnd, TIMER_UI_REFRESH_ID, 350, None);
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let hit = ui
+                .hits
+                .iter()
+                .rev()
+                .find(|h| pt_in_rect(&h.rect, x, y))
+                .map(|h| h.target);
+            if let Some(target) = hit {
+                if matches!(target, HitTarget::TrimStartHandle | HitTarget::TrimEndHandle) {
+                    ui.dragging_trim = Some(target);
+                    SetCapture(hwnd);
+                } else {
+                    handle_click(hwnd, ui, target);
+                }
+            } else if ui.tab == ActiveTab::NowPlaying && pt_in_rect(&ui.trim_track_rect, x, y) {
+                // Click anywhere on trim track moves nearest handle.
+                let (ts, te, dur) = ui.active_trim();
+                let frac = ((x - ui.trim_track_rect.left) as f64
+                    / (ui.trim_track_rect.right - ui.trim_track_rect.left).max(1) as f64)
+                    .clamp(0.0, 1.0);
+                let t = frac * dur;
+                let which = if (t - ts).abs() <= (t - te).abs() {
+                    HitTarget::TrimStartHandle
+                } else {
+                    HitTarget::TrimEndHandle
+                };
+                update_trim_from_x(ui, x, which);
+                ui.dragging_trim = Some(which);
+                SetCapture(hwnd);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            if let Some(which) = ui.dragging_trim {
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                update_trim_from_x(ui, x, which);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            if ui.dragging_trim.is_some() {
+                ui.dragging_trim = None;
+                let _ = ReleaseCapture();
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            if ui.tab == ActiveTab::Recent {
+                let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                ui.scroll_y = (ui.scroll_y - delta / 3).max(0);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            let vk = wparam.0 as u32;
+            let ctrl = (GetKeyState(0x11) as u16 & 0x8000) != 0;
+            if vk == 0x1B {
+                // Esc hides window to tray & stops UI refresh timer.
+                ui.preview_player.stop();
+                let _ = KillTimer(hwnd, TIMER_UI_REFRESH_ID);
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            } else if ctrl && vk == '1' as u32 {
+                handle_click(hwnd, ui, HitTarget::TabNowPlaying);
+            } else if ctrl && vk == '2' as u32 {
+                handle_click(hwnd, ui, HitTarget::TabRecent);
+            } else if ctrl && vk == '3' as u32 {
+                handle_click(hwnd, ui, HitTarget::TabSettings);
+            } else if vk == 0x20 && ui.tab == ActiveTab::NowPlaying {
+                handle_click(hwnd, ui, HitTarget::PauseResume);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == TIMER_UI_REFRESH_ID {
+                if ui.core.converter.snapshot().running {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            } else if wparam.0 == TIMER_RECOVER_ID {
+                let mut st = ui.core.state.lock();
+                if st.recovery_attempts >= 5 {
+                    let _ = KillTimer(hwnd, TIMER_RECOVER_ID);
+                    st.status_message = "Desktop reattachment stopped after 5 retries.".to_string();
+                    return LRESULT(0);
+                }
+                st.recovery_attempts += 1;
+                let pref = st.config.monitor.clone();
+                drop(st);
+                let wp = HWND(*ui.core.wp_hwnd.lock() as *mut _);
+                match attach_wallpaper_window(wp, pref.as_deref()) {
+                    Ok(info) => {
+                        let _ = KillTimer(hwnd, TIMER_RECOVER_ID);
+                        let mut st = ui.core.state.lock();
+                        st.attach_info = Some(info.clone());
+                        st.attach_error = None;
+                        st.recovery_attempts = 0;
+                        drop(st);
+                        if let Some(ref r) = *ui.core.renderer.lock() {
+                            r.send(RenderCmd::Resize {
+                                width: info.width as u32,
+                                height: info.height as u32,
+                            });
+                        }
+                        ui.core.refresh_foreground_state();
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                    Err(e) => {
+                        ui.core.state.lock().attach_error = Some(e);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE => {
+            let wp = HWND(*ui.core.wp_hwnd.lock() as *mut _);
+            let (cur_info, pref) = {
+                let st = ui.core.state.lock();
+                (st.attach_info.clone(), st.config.monitor.clone())
+            };
+            if let Some(ref info) = cur_info {
+                if let Ok(updated) = refresh_wallpaper_bounds(wp, info, pref.as_deref()) {
+                    ui.core.state.lock().attach_info = Some(updated.clone());
+                    if let Some(ref r) = *ui.core.renderer.lock() {
+                        r.send(RenderCmd::Resize {
+                            width: updated.width as u32,
+                            height: updated.height as u32,
+                        });
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_WTSSESSION_CHANGE => {
+            if wparam.0 == WTS_SESSION_LOCK {
+                ui.core.state.lock().locked_or_sleeping = true;
+                ui.core.apply_pause_state();
+            } else if wparam.0 == WTS_SESSION_UNLOCK {
+                ui.core.state.lock().locked_or_sleeping = false;
+                ui.core.refresh_foreground_state();
+                ui.core.apply_pause_state();
+            }
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+        WM_POWERBROADCAST => {
+            if wparam.0 == PBT_APMSUSPEND {
+                ui.core.state.lock().locked_or_sleeping = true;
+                ui.core.apply_pause_state();
+            } else if wparam.0 == PBT_APMRESUMEAUTOMATIC || wparam.0 == PBT_APMRESUMESUSPEND {
+                ui.core.state.lock().locked_or_sleeping = false;
+                ui.core.refresh_foreground_state();
+                ui.core.apply_pause_state();
+                SetTimer(hwnd, TIMER_RECOVER_ID, 600, None);
+            }
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(1)
+        }
+        WM_TRAYICON => {
+            let ev = (lparam.0 & 0xFFFF) as u32;
+            const WM_LBUTTONDBLCLK: u32 = 0x0203;
+            const WM_RBUTTONUP: u32 = 0x0205;
+            if ev == WM_LBUTTONDBLCLK {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = SetForegroundWindow(hwnd);
+                SetTimer(hwnd, TIMER_UI_REFRESH_ID, 350, None);
+                let _ = InvalidateRect(hwnd, None, false);
+            } else if ev == WM_RBUTTONUP {
+                let (is_paused, _) = ui.core.compute_effective_pause();
+                if let Some(cmd) = show_tray_menu(hwnd, is_paused) {
+                    match cmd {
+                        ID_TRAY_OPEN => {
+                            let _ = ShowWindow(hwnd, SW_RESTORE);
+                            let _ = SetForegroundWindow(hwnd);
+                            SetTimer(hwnd, TIMER_UI_REFRESH_ID, 350, None);
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                        ID_TRAY_TOGGLE_PAUSE => {
+                            {
+                                let mut st = ui.core.state.lock();
+                                st.manual_paused = !st.manual_paused;
+                                st.config.paused = st.manual_paused;
+                                let _ = save_config(&st.config);
+                            }
+                            ui.core.apply_pause_state();
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                        ID_TRAY_QUIT => {
+                            let _ = DestroyWindow(hwnd);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            // Hide to tray and stop UI repaint timer so controller stays completely idle.
+            ui.preview_player.stop();
+            let _ = KillTimer(hwnd, TIMER_UI_REFRESH_ID);
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            ui.preview_player.stop();
+            ui.clear_thumb_bitmaps();
+            ui._fg_monitor = None;
+            let _ = KillTimer(hwnd, TIMER_UI_REFRESH_ID);
+            let _ = KillTimer(hwnd, TIMER_RECOVER_ID);
+            let _ = WTSUnRegisterSessionNotification(hwnd);
+            remove_tray_icon(hwnd);
+            ui.core.converter.cancel();
+            *ui.core.renderer.lock() = None;
+            let wp = HWND(*ui.core.wp_hwnd.lock() as *mut _);
+            if !wp.0.is_null() {
+                let _ = DestroyWindow(wp);
+                *ui.core.wp_hwnd.lock() = 0;
+            }
+            restore_normal_desktop();
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn run_cli_probe(path: &str) -> i32 {
+    let info = probe_video_file(path);
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&info).unwrap_or_else(|_| "{}".to_string())
+    );
+    if info.ok { 0 } else { 1 }
+}
+
+fn run_cli_prove_desktop() -> i32 {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        let cls = w!("DriftframeProofWnd");
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(wallpaper_wndproc),
+            hInstance: hinst.into(),
+            lpszClassName: cls,
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+
+        let hwnd = match CreateWindowExW(
+            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
+            cls,
+            w!("DriftframeProof"),
+            WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN | WS_DISABLED,
+            0,
+            0,
+            64,
+            64,
+            None,
+            None,
+            hinst,
+            None,
+        ) {
+            Ok(h) => h,
+            Err(e) => {
+                println!(r#"{{"ok":false,"error":"CreateWindowExW failed: {}"}}"#, e);
+                return 1;
+            }
+        };
+
+        let result = match attach_wallpaper_window(hwnd, None) {
+            Ok(info) => {
+                let parent = windows::Win32::UI::WindowsAndMessaging::GetParent(hwnd)
+                    .unwrap_or_default();
+                let ex_style = windows::Win32::UI::WindowsAndMessaging::GetWindowLongW(
+                    hwnd,
+                    windows::Win32::UI::WindowsAndMessaging::GWL_EXSTYLE,
+                ) as u32;
+                let style = windows::Win32::UI::WindowsAndMessaging::GetWindowLongW(
+                    hwnd,
+                    windows::Win32::UI::WindowsAndMessaging::GWL_STYLE,
+                ) as u32;
+                let hit = SendMessageW(hwnd, WM_NCHITTEST, WPARAM(0), LPARAM(0)).0;
+                let ma = SendMessageW(hwnd, WM_MOUSEACTIVATE, WPARAM(0), LPARAM(0)).0;
+                let parent_matches = (parent.0 as isize) == info.host_parent;
+                let transparent = (ex_style & WS_EX_TRANSPARENT.0) != 0 && hit == -1;
+                let no_activate = (ex_style & WS_EX_NOACTIVATE.0) != 0 && ma == 3;
+                let disabled = (style & WS_DISABLED.0) != 0;
+                let out = serde_json::json!({
+                    "app": "Driftframe",
+                    "ok": parent_matches && transparent && no_activate && disabled,
+                    "mode": info.mode.as_str(),
+                    "progman": format!("0x{:X}", info.progman),
+                    "defview": format!("0x{:X}", info.defview),
+                    "host_parent": format!("0x{:X}", info.host_parent),
+                    "actual_parent": format!("0x{:X}", parent.0 as isize),
+                    "workerw": info.workerw.map(|w| format!("0x{:X}", w)),
+                    "bounds": { "x": info.x, "y": info.y, "w": info.width, "h": info.height },
+                    "parent_matches": parent_matches,
+                    "click_through_httransparent": transparent,
+                    "no_activate": no_activate,
+                    "ws_disabled": disabled,
+                    "ffmpeg_version": probe::ffmpeg_version(),
+                });
+                println!("{}", serde_json::to_string_pretty(&out).unwrap());
+                let _ = DestroyWindow(hwnd);
+                restore_normal_desktop();
+                if parent_matches && transparent && no_activate && disabled {
+                    0
+                } else {
+                    1
+                }
+            }
+            Err(e) => {
+                let _ = DestroyWindow(hwnd);
+                println!("{}", serde_json::to_string_pretty(&serde_json::json!({"ok": false, "error": e})).unwrap());
+                1
+            }
+        };
+        result
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let mut quiet = false;
+    let mut cli_video: Option<String> = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--quiet" => quiet = true,
+            "--prove-desktop" => std::process::exit(run_cli_prove_desktop()),
+            "--probe" => {
+                if let Some(p) = args.get(i + 1) {
+                    std::process::exit(run_cli_probe(p));
+                }
+                std::process::exit(2);
+            }
+            "--video" => {
+                if let Some(p) = args.get(i + 1) {
+                    cli_video = Some(p.clone());
+                    i += 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+
+        let mutex_name = w!("Local\\DriftframeSingleInstanceMutex");
+        let _mutex = CreateMutexW(None, true, mutex_name);
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            if let Ok(existing) = FindWindowW(w!("DriftframeControlWnd"), PCWSTR::null()) {
+                if !existing.0.is_null() {
+                    let _ = PostMessageW(existing, WM_SHOW_UI, WPARAM(0), LPARAM(0));
+                }
+            }
+            CoUninitialize();
+            return;
+        }
+
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+
+        // Wallpaper window behind icons
+        let wp_cls = w!("DriftframeSurfaceWnd");
+        let wp_wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(wallpaper_wndproc),
+            hInstance: hinst.into(),
+            lpszClassName: wp_cls,
+            ..Default::default()
+        };
+        RegisterClassExW(&wp_wc);
+
+        let wp_hwnd = CreateWindowExW(
+            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
+            wp_cls,
+            w!("DriftframeSurface"),
+            WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN | WS_DISABLED,
+            0,
+            0,
+            1920,
+            1080,
+            None,
+            None,
+            hinst,
+            None,
+        )
+        .unwrap_or_default();
+
+        let mut cfg = load_config();
+        cfg.start_with_windows = is_start_with_windows_enabled();
+        if let Some(ref v) = cli_video {
+            if let Ok(valid) = validate_local_video_path(v) {
+                cfg.video_path = Some(valid.to_string_lossy().to_string());
+                cfg.cached_playback_path = None;
+            }
+        }
+
+        let (attach_info, attach_error) =
+            match attach_wallpaper_window(wp_hwnd, cfg.monitor.as_deref()) {
+                Ok(info) => (Some(info), None),
+                Err(e) => (None, Some(e)),
+            };
+
+        let renderer = if let Some(ref info) = attach_info {
+            match RendererHandle::spawn(wp_hwnd, info.width as u32, info.height as u32) {
+                Ok(r) => Some(r),
+                Err(e) => {
+                    let _ = MessageBoxW(
+                        HWND::default(),
+                        PCWSTR(wide_null(&format!("GPU renderer initialization failed:\n{e}")).as_ptr()),
+                        w!("Driftframe"),
+                        MB_OK | MB_ICONERROR,
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let api_port = cfg.api_port;
+        let taskbar_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
+
+        let core = Arc::new(AppCore {
+            state: Mutex::new(SharedState {
+                config: cfg,
+                applied_probe: None,
+                applied_thumb: None,
+                pending: None,
+                attach_info,
+                attach_error,
+                missing_file: false,
+                manual_paused: false,
+                locked_or_sleeping: false,
+                fg_state: ForegroundState::Desktop,
+                status_message: "Ready".to_string(),
+                api_bind: format!("127.0.0.1:{api_port}"),
+                recovery_attempts: 0,
+            }),
+            renderer: Mutex::new(renderer),
+            converter: Arc::new(ConverterHandle::new()),
+            ui_hwnd: Mutex::new(0),
+            wp_hwnd: Mutex::new(wp_hwnd.0 as isize),
+            taskbar_created_msg: taskbar_msg,
+        });
+
+        let _api_server = match load_or_create_api_token() {
+            Ok(tok) => {
+                let backend = Arc::new(BackendImpl {
+                    core: Arc::clone(&core),
+                });
+                match ApiServer::start(api_port, tok, backend) {
+                    Ok(srv) => {
+                        core.state.lock().api_bind = srv.bind_addr().to_string();
+                        Some(srv)
+                    }
+                    Err(e) => {
+                        core.state.lock().status_message = e;
+                        None
+                    }
+                }
+            }
+            Err(e) => {
+                core.state.lock().status_message = e;
+                None
+            }
+        };
+
+        let ui_cls = w!("DriftframeControlWnd");
+        let ui_wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(ui_wndproc),
+            hInstance: hinst.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: ui_cls,
+            ..Default::default()
+        };
+        RegisterClassExW(&ui_wc);
+
+        let ui_state = Box::new(UiState {
+            core: Arc::clone(&core),
+            dpi: 96,
+            tab: ActiveTab::NowPlaying,
+            scroll_y: 0,
+            hits: Vec::new(),
+            dragging_trim: None,
+            trim_track_rect: RECT::default(),
+            preview_player: InWindowPreview::new(),
+            thumb_cache: std::collections::HashMap::new(),
+            font_title: HFONT::default(),
+            font_heading: HFONT::default(),
+            font_body: HFONT::default(),
+            font_body_bold: HFONT::default(),
+            font_small: HFONT::default(),
+            font_small_bold: HFONT::default(),
+            _fg_monitor: None,
+        });
+        let ui_ptr = Box::into_raw(ui_state);
+
+        let win_style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+        let ui_hwnd = CreateWindowExW(
+            Default::default(),
+            ui_cls,
+            w!("Driftframe"),
+            win_style,
+            140,
+            100,
+            540,
+            660,
+            None,
+            None,
+            hinst,
+            Some(ui_ptr as *const _),
+        )
+        .unwrap_or_default();
+        *core.ui_hwnd.lock() = ui_hwnd.0 as isize;
+
+        let _ = add_tray_icon(ui_hwnd, "Driftframe");
+        core.refresh_foreground_state();
+        core.restore_saved_wallpaper();
+
+        if !quiet {
+            let _ = ShowWindow(ui_hwnd, SW_SHOW);
+            SetTimer(ui_hwnd, TIMER_UI_REFRESH_ID, 350, None);
+            core.refresh_foreground_state();
+        }
+
+        // Pre-warm missing thumbnails in background on startup (low priority).
+        let bg_core = Arc::clone(&core);
+        thread::spawn(move || {
+            let recent = bg_core.state.lock().config.recent.clone();
+            let mut changed = false;
+            for item in recent {
+                if item.thumbnail_path.is_none() && Path::new(&item.path).is_file() {
+                    if let Some(tp) = generate_thumbnail(&item.path, 0.25) {
+                        let mut st = bg_core.state.lock();
+                        if let Some(r) = st.config.recent.iter_mut().find(|r| r.path == item.path) {
+                            r.thumbnail_path = Some(tp);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if changed {
+                let cfg = bg_core.state.lock().config.clone();
+                let _ = save_config(&cfg);
+                let uih = HWND(*bg_core.ui_hwnd.lock() as *mut _);
+                if !uih.0.is_null() {
+                    let _ = PostMessageW(uih, WM_API_SYNC, WPARAM(0), LPARAM(0));
+                }
+            }
+        });
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        let _ = Box::from_raw(ui_ptr);
+        CoUninitialize();
+    }
+}

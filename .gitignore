@@ -1,0 +1,14 @@
+# Build outputs & packaged binaries (rebuilt via scripts/build_release.ps1)
+/target/
+/dist/
+
+# Downloaded pinned third-party binaries (documented in THIRD_PARTY_NOTICES.md)
+/third_party/
+
+# Local runtime/config/cache files
+config.json
+config.json.tmp
+api_token
+*.log
+*.bmp
+*.part
