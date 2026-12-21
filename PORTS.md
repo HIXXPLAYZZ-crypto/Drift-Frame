@@ -14,8 +14,8 @@ Branch: `feat/macos-linux-port` (Windows `main` remains untouched and regression
 | Target | Implementation | Compiled on Native Runner | Desktop-Tested | Notes / Limits |
 |---|---|---|---|---|
 | **Windows 11 x64** (`LiveWallpaper.exe`) | Complete | **Yes** (local Win 11 Build `26300`) | **Yes** | Proven 4K30/4K60 `d3d11va`, X-close/Win+D resume, 10 s idle unload, installer verified |
-| **macOS Apple Silicon (13+)** (`Driftframe.app` / `.dmg`) | Implemented | **No** (no Mac runner attached) | **No** | Unsigned unless `DRIFTFRAME_CODESIGN_ID` is set; no Gatekeeper bypass. Partial desktop exposure behind small windows is not detectable without Accessibility permissions (never requested); pauses on non-Finder app activation. |
-| **Linux — KDE Plasma 6 Wayland** | Implemented | **No** (Docker/Linux not running on host) | **No** | Native Plasma `WallpaperItem` plugin (never a fake bottommost window). Wayland hides global foreground app focus from unprivileged clients without compositor protocols (KWin scripting / `org_kde_plasma_window_management`); lock/sleep uses `systemd-logind`. |
+| **macOS Apple Silicon (13+)** (`Driftframe.app` / `.dmg`) | Implemented | **Yes** (`macos-15`, run `50771258232`) | **No** | Unsigned unless `DRIFTFRAME_CODESIGN_ID` is set; no Gatekeeper bypass. Partial desktop exposure behind small windows is not detectable without Accessibility permissions (never requested); pauses on non-Finder app activation. |
+| **Linux — KDE Plasma 6 Wayland** | Implemented | **Yes** (`ubuntu-24.04`, run `50771258232`) | **No** | Native Plasma `WallpaperItem` plugin (never a fake bottommost window). Wayland hides global foreground app focus from unprivileged clients without compositor protocols (KWin scripting / `org_kde_plasma_window_management`); lock/sleep uses `systemd-logind`. |
 | **Linux — GNOME / X11 / other Wayland** | Not implemented | No | No | Explicitly **untested / unsupported**. |
 | **macOS Intel (`x86_64`)** | Not targeted | No | No | Apple Silicon (`aarch64-apple-darwin`) targeted first. |
 
