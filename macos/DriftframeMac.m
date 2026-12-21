@@ -14,6 +14,9 @@
 #include <stdio.h>
 #include <string.h>
 
+static void *const kPlayerReadyCtx = (void *)&kPlayerReadyCtx;
+static const NSUInteger kMaxLogBytes = 512 * 1024;
+
 @interface DfDesktopWindow : NSWindow
 @end
 
@@ -31,7 +34,18 @@
 @property (nonatomic, strong) AVQueuePlayer *player;
 @property (nonatomic, strong) AVPlayerLooper *looper;
 @property (nonatomic, strong) AVPlayerLayer *playerLayer;
+@property (nonatomic, assign) BOOL observingPlayerReady;
+
 @property (nonatomic, strong) NSString *currentPath;
+@property (nonatomic, strong) NSString *stillPath;
+@property (nonatomic, assign) double stillTimestampSec;
+@property (nonatomic, assign) BOOL hasStill;
+@property (nonatomic, strong) AVAssetImageGenerator *activeImageGen;
+@property (nonatomic, assign) uint64_t stillGeneration;
+@property (nonatomic, assign) uint64_t playerGeneration;
+@property (nonatomic, assign) BOOL playerSeekReady;
+@property (nonatomic, assign) BOOL awaitingReveal;
+
 @property (nonatomic, assign) double trimStart;
 @property (nonatomic, assign) double trimEnd;
 @property (nonatomic, assign) BOOL fitFill;
@@ -58,8 +72,8 @@
 @property (nonatomic, strong) NSButton *pauseAppSwitch;
 @property (nonatomic, strong) NSButton *pauseLockSwitch;
 @property (nonatomic, strong) NSButton *loginSwitch;
-@property (nonatomic, strong) id timeObserver;
 @property (nonatomic, assign) BOOL isStartingQuiet;
+@property (nonatomic, strong) NSString *logFilePath;
 @end
 
 static DfController *g_ctrl = nil;
@@ -71,6 +85,65 @@ static void copy_cstr(char *dst, int len, NSString *src) {
 }
 
 @implementation DfController
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        NSString *logDir = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Logs/Driftframe"];
+        [[NSFileManager defaultManager] createDirectoryAtPath:logDir
+                                  withIntermediateDirectories:YES
+                                                   attributes:nil
+                                                        error:nil];
+        _logFilePath = [logDir stringByAppendingPathComponent:@"macos-transitions.log"];
+    }
+    return self;
+}
+
+- (void)logEvent:(NSString *)tag detail:(NSString *)detail {
+    NSWindow *w = self.desktopWindow;
+    BOOL winVis = w ? w.isVisible : NO;
+    BOOL winSpace = w ? w.isOnActiveSpace : NO;
+    NSWindowOcclusionState occ = w ? w.occlusionState : 0;
+    NSInteger lvl = w ? w.level : 0;
+    BOOL layerHidden = self.playerLayer ? self.playerLayer.hidden : YES;
+    BOOL layerReady = self.playerLayer ? self.playerLayer.readyForDisplay : NO;
+    BOOL hasPlayer = (self.player != nil && self.playerLayer.player != nil);
+    float rate = self.player ? self.player.rate : 0.0f;
+    NSString *line = [NSString stringWithFormat:
+        @"%.3f [%@] %@ | win(vis=%d space=%d occ=%lu lvl=%ld) layer(hid=%d ready=%d attached=%d rate=%.2f pGen=%llu) still(has=%d sGen=%llu) state(paused=%d unloaded=%d pos=%.2f ttff=%.1fms rss=%.1fMB)\n",
+        CFAbsoluteTimeGetCurrent(),
+        tag ?: @"ev",
+        detail ?: @"",
+        winVis, winSpace, (unsigned long)occ, (long)lvl,
+        layerHidden, layerReady, hasPlayer, rate,
+        (unsigned long long)self.playerGeneration,
+        self.hasStill, (unsigned long long)self.stillGeneration,
+        self.paused, self.unloaded, self.savedPositionSec,
+        self.lastResumeMs, df_mac_process_rss_mb()];
+
+    NSLog(@"%@", line);
+    if (!self.logFilePath) return;
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSDictionary *attrs = [fm attributesOfItemAtPath:self.logFilePath error:nil];
+    if (attrs && [attrs fileSize] > kMaxLogBytes) {
+        NSString *prev = [self.logFilePath stringByAppendingString:@".prev"];
+        [fm removeItemAtPath:prev error:nil];
+        [fm moveItemAtPath:self.logFilePath toPath:prev error:nil];
+    }
+    NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
+    if (!data) return;
+    if (![fm fileExistsAtPath:self.logFilePath]) {
+        [data writeToFile:self.logFilePath atomically:YES];
+    } else {
+        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:self.logFilePath];
+        if (fh) {
+            [fh seekToEndOfFile];
+            [fh writeData:data];
+            [fh closeFile];
+        }
+    }
+}
 
 - (void)emit:(int)kind detail:(NSString *)detail {
     if (self.callback) {
@@ -98,18 +171,166 @@ static void copy_cstr(char *dst, int len, NSString *src) {
 }
 
 - (void)removeObservers {
+    [self stopObservingPlayerLayer];
     [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:self];
     [[NSDistributedNotificationCenter defaultCenter] removeObserver:self];
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
+- (void)startObservingPlayerLayer {
+    if (self.playerLayer && !self.observingPlayerReady) {
+        [self.playerLayer addObserver:self
+                           forKeyPath:@"readyForDisplay"
+                              options:(NSKeyValueObservingOptionInitial | NSKeyValueObservingOptionNew)
+                              context:kPlayerReadyCtx];
+        self.observingPlayerReady = YES;
+    }
+}
+
+- (void)stopObservingPlayerLayer {
+    if (self.playerLayer && self.observingPlayerReady) {
+        [self.playerLayer removeObserver:self forKeyPath:@"readyForDisplay" context:kPlayerReadyCtx];
+        self.observingPlayerReady = NO;
+    }
+}
+
+- (void)observeValueForKeyPath:(NSString *)keyPath
+                      ofObject:(id)object
+                        change:(NSDictionary<NSKeyValueChangeKey, id> *)change
+                       context:(void *)context {
+    if (context == kPlayerReadyCtx && object == self.playerLayer && [keyPath isEqualToString:@"readyForDisplay"]) {
+        BOOL ready = self.playerLayer.readyForDisplay;
+        uint64_t myGen = self.playerGeneration;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (myGen != self.playerGeneration) return;
+            if (!ready) {
+                /* If the video layer ever drops its frame (e.g. Space/fullscreen transition),
+                 * immediately hide it so the cached still layer stays visible without flashing black. */
+                if (!self.playerLayer.hidden && self.hasStill) {
+                    [CATransaction begin];
+                    [CATransaction setDisableActions:YES];
+                    self.playerLayer.hidden = YES;
+                    [CATransaction commit];
+                    [self logEvent:@"layer_lost_ready" detail:@"covered_by_still"];
+                } else {
+                    [self logEvent:@"layer_not_ready" detail:@"waiting"];
+                }
+                return;
+            }
+            [self revealPlayerIfReadyForGeneration:myGen];
+        });
+        return;
+    }
+    [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
+}
+
+- (void)revealPlayerIfReadyForGeneration:(uint64_t)gen {
+    if (gen != self.playerGeneration) return;
+    if (self.paused || self.unloaded || !self.player || !self.playerLayer) return;
+    if (!self.playerSeekReady || !self.playerLayer.readyForDisplay) return;
+
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.playerLayer.hidden = NO;
+    [CATransaction commit];
+
+    if (self.awaitingReveal) {
+        self.awaitingReveal = NO;
+        if (self.lastResumeStart > 0.0) {
+            self.lastResumeMs = (CFAbsoluteTimeGetCurrent() - self.lastResumeStart) * 1000.0;
+        }
+        [self logEvent:@"reveal_player" detail:@"frame_ready"];
+    }
+    /* Ensure we hold one fresh bounded still for the current video in case the next
+     * focus change or 10s idle release unloads the decoder. */
+    if (!self.hasStill || ![self.stillPath isEqualToString:self.currentPath]) {
+        [self captureStillAsyncAtTime:self.savedPositionSec path:self.currentPath];
+    }
+}
+
+- (void)cancelPendingStillCapture {
+    self.stillGeneration += 1;
+    if (self.activeImageGen) {
+        [self.activeImageGen cancelAllCGImageGeneration];
+        self.activeImageGen = nil;
+    }
+}
+
+- (void)captureStillAsyncAtTime:(double)timeSec path:(NSString *)path {
+    if (!path || path.length == 0) return;
+    [self cancelPendingStillCapture];
+    uint64_t myGen = self.stillGeneration;
+    NSString *targetPath = [path copy];
+    double clamped = MAX(0.0, timeSec);
+
+    NSURL *url = [NSURL fileURLWithPath:targetPath];
+    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:nil];
+    AVAssetImageGenerator *gen = [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
+    gen.appliesPreferredTrackTransform = YES;
+    gen.maximumSize = CGSizeMake(1280, 720);
+    gen.requestedTimeToleranceBefore = CMTimeMakeWithSeconds(0.5, 600);
+    gen.requestedTimeToleranceAfter = CMTimeMakeWithSeconds(0.5, 600);
+    self.activeImageGen = gen;
+
+    CMTime req = CMTimeMakeWithSeconds(clamped, 600);
+    NSValue *val = [NSValue valueWithCMTime:req];
+    __weak DfController *weakSelf = self;
+    [gen generateCGImagesAsynchronouslyForTimes:@[ val ]
+                              completionHandler:^(CMTime requestedTime,
+                                                  CGImageRef image,
+                                                  CMTime actualTime,
+                                                  AVAssetImageGeneratorResult result,
+                                                  NSError *error) {
+        (void)requestedTime;
+        (void)actualTime;
+        (void)error;
+        if (image) {
+            CGImageRetain(image);
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            DfController *strong = weakSelf;
+            if (!strong || myGen != strong.stillGeneration) {
+                if (image) CGImageRelease(image);
+                return;
+            }
+            strong.activeImageGen = nil;
+            if (result == AVAssetImageGeneratorSucceeded && image &&
+                [strong.currentPath isEqualToString:targetPath]) {
+                [CATransaction begin];
+                [CATransaction setDisableActions:YES];
+                strong.stillLayer.contents = (__bridge id)image;
+                strong.stillLayer.contentsGravity = strong.fitFill
+                    ? kCAGravityResizeAspectFill
+                    : kCAGravityResizeAspect;
+                [CATransaction commit];
+                strong.stillPath = targetPath;
+                strong.stillTimestampSec = clamped;
+                strong.hasStill = YES;
+                [strong logEvent:@"still_ready" detail:[NSString stringWithFormat:@"t=%.2f", clamped]];
+            }
+            if (image) CGImageRelease(image);
+        });
+    }];
+}
+
+- (void)ensureDesktopWindowVisibleForReason:(NSString *)reason {
+    if (!self.desktopWindow) return;
+    /* Never raise above kCGDesktopWindowLevel and never orderBack unnecessarily
+     * during ordinary focus switches while already visible. */
+    if (!self.desktopWindow.isVisible) {
+        [self.desktopWindow orderBack:nil];
+        [self logEvent:@"window_reordered" detail:reason];
+    }
+}
+
 - (void)onAppActivated:(NSNotification *)n {
     NSRunningApplication *app = n.userInfo[NSWorkspaceApplicationKey];
     NSString *bid = app.bundleIdentifier ?: @"unknown";
+    [self logEvent:@"app_activated" detail:bid];
     if ([bid isEqualToString:@"com.apple.finder"]) {
-        /* Note: macOS does not expose partial desktop exposure behind small windows
-         * without Accessibility permissions or polling. We only treat Finder activation
-         * as desktop-active and never request broad permissions. */
+        /* macOS does not expose partial desktop exposure behind small windows without
+         * Accessibility permissions or polling. Only Finder activation is treated as
+         * desktop-active; we never request broad permissions. */
         [self emit:DF_EV_FG_DESKTOP detail:bid];
     } else if ([bid isEqualToString:[[NSBundle mainBundle] bundleIdentifier]]) {
         [self emit:DF_EV_FG_SELF detail:bid];
@@ -120,15 +341,17 @@ static void copy_cstr(char *dst, int len, NSString *src) {
 
 - (void)onSpaceChanged:(NSNotification *)n {
     (void)n;
+    [self logEvent:@"space_changed" detail:@""];
+    [self ensureDesktopWindowVisibleForReason:@"space_changed"];
     [self emit:DF_EV_SPACE_CHANGED detail:@""];
 }
 
-- (void)onWillSleep:(NSNotification *)n { (void)n; [self emit:DF_EV_SLEEP detail:@""]; }
-- (void)onDidWake:(NSNotification *)n { (void)n; [self emit:DF_EV_WAKE detail:@""]; }
-- (void)onScreensDidSleep:(NSNotification *)n { (void)n; [self emit:DF_EV_SLEEP detail:@"screens"]; }
-- (void)onScreensDidWake:(NSNotification *)n { (void)n; [self emit:DF_EV_WAKE detail:@"screens"]; }
-- (void)onScreenLocked:(NSNotification *)n { (void)n; [self emit:DF_EV_LOCKED detail:@""]; }
-- (void)onScreenUnlocked:(NSNotification *)n { (void)n; [self emit:DF_EV_UNLOCKED detail:@""]; }
+- (void)onWillSleep:(NSNotification *)n { (void)n; [self logEvent:@"sleep" detail:@"system"]; [self emit:DF_EV_SLEEP detail:@""]; }
+- (void)onDidWake:(NSNotification *)n { (void)n; [self logEvent:@"wake" detail:@"system"]; [self ensureDesktopWindowVisibleForReason:@"wake"]; [self emit:DF_EV_WAKE detail:@""]; }
+- (void)onScreensDidSleep:(NSNotification *)n { (void)n; [self logEvent:@"sleep" detail:@"screens"]; [self emit:DF_EV_SLEEP detail:@"screens"]; }
+- (void)onScreensDidWake:(NSNotification *)n { (void)n; [self logEvent:@"wake" detail:@"screens"]; [self ensureDesktopWindowVisibleForReason:@"screens_wake"]; [self emit:DF_EV_WAKE detail:@"screens"]; }
+- (void)onScreenLocked:(NSNotification *)n { (void)n; [self logEvent:@"lock" detail:@""]; [self emit:DF_EV_LOCKED detail:@""]; }
+- (void)onScreenUnlocked:(NSNotification *)n { (void)n; [self logEvent:@"unlock" detail:@""]; [self ensureDesktopWindowVisibleForReason:@"unlock"]; [self emit:DF_EV_UNLOCKED detail:@""]; }
 
 - (void)onScreenParamsChanged:(NSNotification *)n {
     (void)n;
@@ -143,6 +366,8 @@ static void copy_cstr(char *dst, int len, NSString *src) {
             [CATransaction commit];
         }
     }
+    [self logEvent:@"screen_changed" detail:@""];
+    [self ensureDesktopWindowVisibleForReason:@"screen_changed"];
     [self emit:DF_EV_SCREEN_CHANGED detail:@""];
 }
 
@@ -263,11 +488,17 @@ static void copy_cstr(char *dst, int len, NSString *src) {
                       styleMask:NSWindowStyleMaskBorderless
                         backing:NSBackingStoreBuffered
                           defer:NO];
+        /* Keep strictly at kCGDesktopWindowLevel (above OS wallpaper, below Finder desktop
+         * icons and all app windows). Never hide on deactivate or Hide Others. */
         self.desktopWindow.level = kCGDesktopWindowLevel;
         self.desktopWindow.ignoresMouseEvents = YES;
         self.desktopWindow.opaque = YES;
         self.desktopWindow.hasShadow = NO;
+        self.desktopWindow.hidesOnDeactivate = NO;
+        self.desktopWindow.canHide = NO;
+        self.desktopWindow.releasedWhenClosed = NO;
         self.desktopWindow.backgroundColor = [NSColor blackColor];
+        /* Canonical AppKit flags for desktop-pinned wallpaper window across Spaces/Expose. */
         self.desktopWindow.collectionBehavior =
             NSWindowCollectionBehaviorCanJoinAllSpaces |
             NSWindowCollectionBehaviorStationary |
@@ -286,36 +517,32 @@ static void copy_cstr(char *dst, int len, NSString *src) {
 
         self.playerLayer = [AVPlayerLayer playerLayerWithPlayer:nil];
         self.playerLayer.frame = root.bounds;
+        self.playerLayer.hidden = YES; /* Keep stillLayer visible until readyForDisplay == YES */
         self.playerLayer.videoGravity = self.fitFill ? AVLayerVideoGravityResizeAspectFill : AVLayerVideoGravityResizeAspect;
         [root addSublayer:self.playerLayer];
+
+        [self startObservingPlayerLayer];
+        [self.desktopWindow orderBack:nil];
+        [self logEvent:@"attach_desktop" detail:NSStringFromRect(scr.frame)];
     } else {
         [self.desktopWindow setFrame:scr.frame display:YES];
+        [self ensureDesktopWindowVisibleForReason:@"reattach"];
     }
-    [self.desktopWindow orderBack:nil];
     return 0;
-}
-
-- (void)captureStillAtCurrentTime {
-    if (!self.currentPath) return;
-    NSURL *url = [NSURL fileURLWithPath:self.currentPath];
-    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:nil];
-    AVAssetImageGenerator *gen = [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
-    gen.appliesPreferredTrackTransform = YES;
-    gen.maximumSize = CGSizeMake(1280, 720);
-    CMTime t = CMTimeMakeWithSeconds(self.savedPositionSec, 600);
-    CGImageRef cg = [gen copyCGImageAtTime:t actualTime:NULL error:NULL];
-    if (cg) {
-        [CATransaction begin];
-        [CATransaction setDisableActions:YES];
-        self.stillLayer.contents = (__bridge id)cg;
-        self.stillLayer.contentsGravity = self.fitFill ? kCAGravityResizeAspectFill : kCAGravityResizeAspect;
-        [CATransaction commit];
-        CGImageRelease(cg);
-    }
 }
 
 - (void)buildPlayerAtPosition:(double)posSec {
     if (!self.currentPath) return;
+    self.playerGeneration += 1;
+    uint64_t myGen = self.playerGeneration;
+
+    /* Hide playerLayer immediately (no implicit animation) so stillLayer stays visible
+     * until the new player finishes seeking AND readyForDisplay becomes YES. */
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.playerLayer.hidden = YES;
+    [CATransaction commit];
+
     NSURL *url = [NSURL fileURLWithPath:self.currentPath];
     AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:nil];
     AVPlayerItem *templateItem = [AVPlayerItem playerItemWithAsset:asset];
@@ -344,28 +571,70 @@ static void copy_cstr(char *dst, int len, NSString *src) {
         self.looper = [AVPlayerLooper playerLooperWithPlayer:self.player templateItem:templateItem];
     }
 
-    self.playerLayer.player = self.player;
     self.playerLayer.videoGravity = self.fitFill ? AVLayerVideoGravityResizeAspectFill : AVLayerVideoGravityResizeAspect;
+    self.playerLayer.player = self.player;
     self.unloaded = NO;
+    self.awaitingReveal = !self.paused;
+    self.playerSeekReady = (posSec <= 0.05);
 
     if (posSec > 0.05) {
         CMTime seekT = CMTimeMakeWithSeconds(posSec, 600);
-        [self.player seekToTime:seekT toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
+        __weak DfController *weakSelf = self;
+        [self.player seekToTime:seekT
+                toleranceBefore:kCMTimeZero
+                 toleranceAfter:kCMTimeZero
+              completionHandler:^(BOOL finished) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                DfController *strong = weakSelf;
+                if (!strong || myGen != strong.playerGeneration) return;
+                if (!finished) {
+                    [strong logEvent:@"seek_cancelled" detail:@"stale_or_interrupted"];
+                    return;
+                }
+                strong.playerSeekReady = YES;
+                [strong revealPlayerIfReadyForGeneration:myGen];
+            });
+        }];
     }
+
     if (!self.paused) {
         self.lastResumeStart = CFAbsoluteTimeGetCurrent();
         [self.player play];
-        self.lastResumeMs = (CFAbsoluteTimeGetCurrent() - self.lastResumeStart) * 1000.0;
+        [self logEvent:@"player_built_play" detail:[NSString stringWithFormat:@"pos=%.2f", posSec]];
+        [self revealPlayerIfReadyForGeneration:myGen];
+    } else {
+        [self logEvent:@"player_built_paused" detail:[NSString stringWithFormat:@"pos=%.2f", posSec]];
     }
 }
 
-- (void)releasePlayer {
+- (void)releasePlayerKeepStill:(BOOL)keepStill {
+    /* Advance generation first so any in-flight seek/KVO callbacks become stale no-ops. */
+    self.playerGeneration += 1;
+    self.awaitingReveal = NO;
+    self.playerSeekReady = NO;
+
+    double savePos = self.savedPositionSec;
     if (self.player) {
         CMTime ct = self.player.currentTime;
         if (CMTIME_IS_NUMERIC(ct)) {
-            self.savedPositionSec = MAX(0.0, CMTimeGetSeconds(ct));
+            savePos = MAX(0.0, CMTimeGetSeconds(ct));
+            self.savedPositionSec = savePos;
         }
-        [self captureStillAtCurrentTime];
+    }
+
+    /* Keep the existing stillLayer visible before hiding/detaching AVPlayerLayer so there
+     * is never a black frame on unload. If no still exists yet, kick off an async capture
+     * without ever blocking the main thread. */
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.playerLayer.hidden = YES;
+    [CATransaction commit];
+
+    if (keepStill && self.currentPath && (!self.hasStill || fabs(self.stillTimestampSec - savePos) > 0.25)) {
+        [self captureStillAsyncAtTime:savePos path:self.currentPath];
+    }
+
+    if (self.player) {
         [self.player pause];
         if (self.looper) {
             [self.looper disableLooping];
@@ -375,7 +644,9 @@ static void copy_cstr(char *dst, int len, NSString *src) {
         [self.player removeAllItems];
         self.player = nil;
     }
+
     self.unloaded = (self.currentPath != nil);
+    [self logEvent:@"release_player" detail:(keepStill ? @"keep_still" : @"clear")];
 }
 
 @end
@@ -412,8 +683,11 @@ void df_mac_shutdown(void) {
         if (!g_ctrl) return;
         dispatch_async(dispatch_get_main_queue(), ^{
             df_mac_cancel_unload_timer();
-            [g_ctrl releasePlayer];
+            [g_ctrl cancelPendingStillCapture];
+            [g_ctrl releasePlayerKeepStill:NO];
             [g_ctrl removeObservers];
+            g_ctrl.stillLayer.contents = nil;
+            g_ctrl.hasStill = NO;
             if (g_ctrl.desktopWindow) {
                 [g_ctrl.desktopWindow close];
                 g_ctrl.desktopWindow = nil;
@@ -422,6 +696,7 @@ void df_mac_shutdown(void) {
                 [[NSStatusBar systemStatusBar] removeStatusItem:g_ctrl.statusItem];
                 g_ctrl.statusItem = nil;
             }
+            [g_ctrl logEvent:@"shutdown" detail:@"clean"];
             [NSApp terminate:nil];
         });
     }
@@ -443,7 +718,8 @@ void df_mac_detach_desktop(void) {
     @autoreleasepool {
         if (!g_ctrl) return;
         dispatch_async(dispatch_get_main_queue(), ^{
-            [g_ctrl releasePlayer];
+            [g_ctrl cancelPendingStillCapture];
+            [g_ctrl releasePlayerKeepStill:NO];
             if (g_ctrl.desktopWindow) {
                 [g_ctrl.desktopWindow orderOut:nil];
             }
@@ -481,7 +757,7 @@ int df_mac_probe(const char *path, DfMacProbeResult *out) {
         out->fps = vt.nominalFrameRate > 0.1 ? vt.nominalFrameRate : 30.0;
         CMTime d = asset.duration;
         out->duration_sec = CMTIME_IS_NUMERIC(d) ? CMTimeGetSeconds(d) : 0.0;
-        out->hw_supported = 1; /* AVFoundation uses VideoToolbox where hardware decoder exists */
+        out->hw_supported = 1;
         copy_cstr(out->codec, sizeof(out->codec), @"avfoundation");
         out->ok = 1;
         return 0;
@@ -492,13 +768,24 @@ int df_mac_load_video(const char *path, double trim_start, double trim_end, int 
     if (!path || !g_ctrl) return -1;
     NSString *p = [NSString stringWithUTF8String:path];
     dispatch_async(dispatch_get_main_queue(), ^{
-        [g_ctrl releasePlayer];
+        [g_ctrl cancelPendingStillCapture];
+        [g_ctrl releasePlayerKeepStill:NO];
         g_ctrl.currentPath = p;
         g_ctrl.trimStart = MAX(0.0, trim_start);
         g_ctrl.trimEnd = trim_end;
         g_ctrl.fitFill = (fit_fill != 0);
         g_ctrl.savedPositionSec = MAX(0.0, trim_start);
+        g_ctrl.hasStill = NO;
+        g_ctrl.stillPath = nil;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
         g_ctrl.stillLayer.contents = nil;
+        g_ctrl.playerLayer.hidden = YES;
+        [CATransaction commit];
+
+        /* Pre-warm one RAM-bounded still asynchronously so the first pause/unload
+         * already has a frame staged without blocking the main thread. */
+        [g_ctrl captureStillAsyncAtTime:g_ctrl.savedPositionSec path:p];
         [g_ctrl buildPlayerAtPosition:g_ctrl.savedPositionSec];
     });
     return 0;
@@ -508,31 +795,50 @@ void df_mac_set_fit_mode(int fit_fill) {
     if (!g_ctrl) return;
     dispatch_async(dispatch_get_main_queue(), ^{
         g_ctrl.fitFill = (fit_fill != 0);
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
         g_ctrl.playerLayer.videoGravity = g_ctrl.fitFill ? AVLayerVideoGravityResizeAspectFill : AVLayerVideoGravityResizeAspect;
         g_ctrl.stillLayer.contentsGravity = g_ctrl.fitFill ? kCAGravityResizeAspectFill : kCAGravityResizeAspect;
+        [CATransaction commit];
     });
 }
 
 void df_mac_set_paused(int paused) {
     if (!g_ctrl) return;
     dispatch_async(dispatch_get_main_queue(), ^{
-        g_ctrl.paused = (paused != 0);
+        BOOL wantPaused = (paused != 0);
+        if (wantPaused == g_ctrl.paused) {
+            return;
+        }
+        g_ctrl.paused = wantPaused;
         if (g_ctrl.paused) {
+            g_ctrl.awaitingReveal = NO;
             if (g_ctrl.player) {
                 CMTime ct = g_ctrl.player.currentTime;
                 if (CMTIME_IS_NUMERIC(ct)) {
                     g_ctrl.savedPositionSec = MAX(0.0, CMTimeGetSeconds(ct));
                 }
                 [g_ctrl.player pause];
+                /* Stage a fresh async still matching the paused frame so a later 10s unload
+                 * never blanks or extracts synchronously on the main thread. */
+                if (g_ctrl.currentPath) {
+                    [g_ctrl captureStillAsyncAtTime:g_ctrl.savedPositionSec path:g_ctrl.currentPath];
+                }
             }
+            [g_ctrl logEvent:@"paused" detail:@"keep_frame"];
         } else {
-            if (!g_ctrl.player && g_ctrl.currentPath) {
+            BOOL wasCold = (!g_ctrl.player && g_ctrl.currentPath != nil);
+            g_ctrl.lastResumeStart = CFAbsoluteTimeGetCurrent();
+            g_ctrl.awaitingReveal = YES;
+            if (wasCold) {
+                /* Cold resume after idle unload: keep stillLayer visible until seek + readyForDisplay. */
                 [g_ctrl buildPlayerAtPosition:g_ctrl.savedPositionSec];
             } else if (g_ctrl.player) {
-                g_ctrl.lastResumeStart = CFAbsoluteTimeGetCurrent();
+                g_ctrl.playerSeekReady = YES;
                 [g_ctrl.player play];
-                g_ctrl.lastResumeMs = (CFAbsoluteTimeGetCurrent() - g_ctrl.lastResumeStart) * 1000.0;
+                [g_ctrl revealPlayerIfReadyForGeneration:g_ctrl.playerGeneration];
             }
+            [g_ctrl logEvent:@"resume_requested" detail:(wasCold ? @"cold" : @"warm")];
         }
         g_ctrl.pauseMenuItem.title = g_ctrl.paused ? @"Resume" : @"Pause";
     });
@@ -541,17 +847,23 @@ void df_mac_set_paused(int paused) {
 void df_mac_release_memory(void) {
     if (!g_ctrl) return;
     dispatch_async(dispatch_get_main_queue(), ^{
-        [g_ctrl releasePlayer];
+        [g_ctrl releasePlayerKeepStill:YES];
     });
 }
 
 void df_mac_stop(void) {
     if (!g_ctrl) return;
     dispatch_async(dispatch_get_main_queue(), ^{
-        [g_ctrl releasePlayer];
+        [g_ctrl cancelPendingStillCapture];
+        [g_ctrl releasePlayerKeepStill:NO];
         g_ctrl.currentPath = nil;
+        g_ctrl.stillPath = nil;
+        g_ctrl.hasStill = NO;
         g_ctrl.savedPositionSec = 0.0;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
         g_ctrl.stillLayer.contents = nil;
+        [CATransaction commit];
         g_ctrl.unloaded = NO;
     });
 }
