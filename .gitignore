@@ -12,3 +12,6 @@ api_token
 *.log
 *.bmp
 *.part
+
+# Installer build cache
+/installer/target/

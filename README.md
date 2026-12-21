@@ -4,11 +4,10 @@ Native Windows 11 x64 live video wallpaper utility built in Rust with Direct3D 1
 
 > **Important packaging note:** `dist/LiveWallpaper.exe` dynamically links against the companion FFmpeg LGPL-3.0 shared DLLs (`avcodec-62.dll`, `avformat-62.dll`, `avutil-60.dll`, `swscale-9.dll`, `swresample-6.dll`, `avfilter-11.dll`, `avdevice-62.dll`) and invokes the bundled `ffmpeg.exe` for thumbnail generation and compatible-copy conversion. It is **not** a single-file standalone binary — extract and keep all files in `dist/Driftframe-win64-portable.zip` together.
 
-## Direct Downloads (`portable/`)
+## Direct Downloads
 
-Prebuilt Windows 11 x64 binaries are checked into [`portable/`](portable/) so users can download them directly without building from source:
-- **Unpacked files (no ZIP extraction):** download `LiveWallpaper.exe`, `ffmpeg.exe`, all 7 FFmpeg DLLs (`avcodec-62.dll`, `avdevice-62.dll`, `avfilter-11.dll`, `avformat-62.dll`, `avutil-60.dll`, `swresample-6.dll`, `swscale-9.dll`), `THIRD_PARTY_NOTICES.md`, and `licenses/FFMPEG-LICENSE.txt` into the **same folder**, then run `LiveWallpaper.exe`.
-- **Single archive:** [`portable/Driftframe-win64-portable.zip`](portable/Driftframe-win64-portable.zip) (67.28 MB).
+- **Standalone installer (recommended, single `.exe` — no ZIP, no companion DLLs):** [`Driftframe-Setup.exe`](Driftframe-Setup.exe) (`67.80 MB`). Double-click to install Driftframe per-user (no admin rights required) into `%LOCALAPPDATA%\Programs\Driftframe\`, add a Start Menu shortcut (optional Desktop shortcut), and register an uninstaller in Windows Installed Apps.
+- **Portable files (`portable/`):** [`portable/`](portable/) contains the unpacked app (`LiveWallpaper.exe`, `ffmpeg.exe`, all 7 FFmpeg DLLs, `THIRD_PARTY_NOTICES.md`, and `licenses/FFMPEG-LICENSE.txt`) plus [`portable/Driftframe-win64-portable.zip`](portable/Driftframe-win64-portable.zip) (`67.28 MB`). Keep all unpacked files in the **same folder**.
 
 ## Build & Package (reproducible)
 
