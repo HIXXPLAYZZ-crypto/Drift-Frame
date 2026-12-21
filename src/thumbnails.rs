@@ -28,6 +28,36 @@ use crate::probe::{
 };
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+const MAX_DISK_THUMBNAILS: usize = 40;
+
+fn prune_thumbnail_cache() {
+    let dir = thumbnail_dir();
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if !p.is_file() {
+                return None;
+            }
+            let modified = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            Some((modified, p))
+        })
+        .collect();
+    if files.len() <= MAX_DISK_THUMBNAILS {
+        return;
+    }
+    files.sort_by_key(|(t, _)| *t);
+    let remove_count = files.len() - MAX_DISK_THUMBNAILS;
+    for (_, p) in files.into_iter().take(remove_count) {
+        let _ = std::fs::remove_file(p);
+    }
+}
 
 pub fn thumbnail_path_for(video_path: &str) -> Option<PathBuf> {
     let meta = std::fs::metadata(video_path).ok()?;
@@ -90,6 +120,7 @@ pub fn generate_thumbnail(video_path: &str, seek_sec: f64) -> Option<String> {
 
     if status.success() && tmp.is_file() {
         if std::fs::rename(&tmp, &out_path).is_ok() {
+            prune_thumbnail_cache();
             return Some(out_path.to_string_lossy().to_string());
         }
     }
@@ -121,6 +152,7 @@ pub fn generate_thumbnail(video_path: &str, seek_sec: f64) -> Option<String> {
         .status()
         .ok()?;
     if status0.success() && tmp.is_file() && std::fs::rename(&tmp, &out_path).is_ok() {
+        prune_thumbnail_cache();
         return Some(out_path.to_string_lossy().to_string());
     }
     let _ = std::fs::remove_file(&tmp);

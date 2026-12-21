@@ -61,6 +61,20 @@ Seamless 10-second 3840×2160 H.264 clips looped continuously (`pause_when_app_i
 | **4K30** | 10 min | **30.00 fps** | 18,167 | 0 | 60 | 20.48 ms | 0.28% | 2.4% | 5.3% | 191.2 MB | 1 |
 | **4K60** | 10 min | **60.00 fps** | 36,268 | 0 | 60 | 6.23 ms | 0.48% | 2.0% | 9.9% | 191.3 MB | 1 |
 
+## Memory-Release Mode (Measured on `earth-4k.mp4`, 3840×2160 @ 60 fps H.264)
+
+- Immediately stops decoding and presentation when another app, File Explorer, or Driftframe UI takes focus.
+- After 10 seconds out of focus (or immediately on true captionless/borderless fullscreen, lock, or sleep), saves the exact playhead, drops both decoders (`primary` + `staged` prebuffer) and 4K GPU textures, flushes D3D11, and keeps only one downscaled still (`≤ 1280×720`) so the desktop never flashes. No working-set trimming is used.
+- Resumes at the saved playhead when the desktop returns without ever overriding manual **Pause**.
+
+| State | Private RAM | Dedicated GPU | Shared GPU | Resume to First Frame |
+|---|---:|---:|---:|---:|
+| **Previous build — Paused 12 s** | `223.45 MB` | `782.22 MB` | `43.90 MB` | `48 ms` (warm) |
+| **Updated build — Playing** | `279.62 MB` | `782.11 MB` | `34.41 MB` | — |
+| **Updated build — Paused 1 s (warm)** | `256.09 MB` | `782.11 MB` | `34.41 MB` | `< 1 ms` (warm) |
+| **Updated build — Unloaded 12 s (`out_of_focus_10s`)** | **`134.99 MB`** | **`61.71 MB` (−92.1%)** | **`3.45 MB` (−90.0%)** | `109–592 ms` (cold reopen+seek) |
+| **After 20 switch cycles — Unloaded** | `190.06 MB` | **`61.72 MB`** | `7.67 MB` | flat across 20 cycles (`q=0`, `renderers=1`) |
+
 ## Localhost REST API (`/api/v1`)
 
 Bound strictly to `127.0.0.1:47831`. Control-only (never streams video bytes).

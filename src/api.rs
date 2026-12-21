@@ -44,6 +44,7 @@ pub struct StatusSnapshot {
     pub conversion: ConversionStatus,
     pub api_bind: String,
     pub memory_mb: f64,
+    pub private_memory_mb: f64,
     pub launch_animation: LaunchAnimationStatus,
 }
 

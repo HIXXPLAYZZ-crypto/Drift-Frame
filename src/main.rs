@@ -33,7 +33,9 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows::Win32::System::ProcessStatus::{
+    GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+};
 use windows::Win32::System::RemoteDesktop::{
     WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
 };
@@ -66,7 +68,10 @@ use converter::ConverterHandle;
 use desktop::{
     attach_wallpaper_window, refresh_wallpaper_bounds, restore_normal_desktop, DesktopAttachInfo,
 };
-use foreground::{classify_foreground_window, ForegroundMonitor, ForegroundState, WM_FOREGROUND_CHANGED};
+use foreground::{
+    classify_foreground_window, is_fullscreen_foreground, ForegroundMonitor, ForegroundState,
+    WM_FOREGROUND_CHANGED,
+};
 use launch_anim::{
     blend_content_region, LaunchAnimationStatus, LaunchAnimator, TIMER_LAUNCH_ANIM_ID,
 };
@@ -86,6 +91,11 @@ const WM_SHOW_UI: u32 = WM_APP + 21;
 const WM_PREVIEW_FRAME: u32 = WM_APP + 22;
 const TIMER_UI_REFRESH_ID: usize = 1;
 const TIMER_RECOVER_ID: usize = 2;
+const TIMER_MEM_RELEASE_ID: usize = 4;
+const MEM_RELEASE_DELAY_MS: u32 = 10_000;
+const MAX_THUMB_CACHE: usize = 24;
+const WM_ARM_MEM_RELEASE: u32 = WM_APP + 26;
+const WM_CANCEL_MEM_RELEASE: u32 = WM_APP + 27;
 
 const PBT_APMSUSPEND: usize = 0x0004;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
@@ -173,6 +183,24 @@ fn process_memory_mb() -> f64 {
     }
 }
 
+fn process_private_memory_mb() -> f64 {
+    unsafe {
+        let mut pmc = PROCESS_MEMORY_COUNTERS_EX::default();
+        pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        if GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            &mut pmc as *mut _ as *mut PROCESS_MEMORY_COUNTERS,
+            pmc.cb,
+        )
+        .is_ok()
+        {
+            pmc.PrivateUsage as f64 / (1024.0 * 1024.0)
+        } else {
+            0.0
+        }
+    }
+}
+
 fn file_name_of(path: &str) -> String {
     Path::new(path)
         .file_name()
@@ -235,16 +263,42 @@ impl AppCore {
 
     fn apply_pause_state(&self) {
         let (paused, reason) = self.compute_effective_pause();
+        let hwnd = HWND(*self.ui_hwnd.lock() as *mut _);
+        let is_locked = matches!(reason.as_deref(), Some("session_locked_or_asleep"));
+        let is_fullscreen = if paused && !is_locked && !hwnd.0.is_null() {
+            let st = self.state.lock();
+            let check_fs = st.config.pause_when_app_in_front
+                && matches!(st.fg_state, ForegroundState::AppInFront(_));
+            drop(st);
+            check_fs && is_fullscreen_foreground(hwnd)
+        } else {
+            false
+        };
+
         if let Some(ref r) = *self.renderer.lock() {
             r.send(RenderCmd::SetPaused(paused, reason.clone()));
+            if is_locked {
+                r.send(RenderCmd::ReleaseMemory("session_locked_or_asleep".to_string()));
+            } else if is_fullscreen {
+                r.send(RenderCmd::ReleaseMemory("fullscreen_app".to_string()));
+            }
         }
-        let tip = if paused {
-            "Driftframe (Paused)"
-        } else {
-            "Driftframe"
-        };
-        let hwnd = HWND(*self.ui_hwnd.lock() as *mut _);
+
         if !hwnd.0.is_null() {
+            unsafe {
+                if !paused || is_locked || is_fullscreen {
+                    // Cancel any pending 10 s out-of-focus timer on desktop return or immediate unload.
+                    let _ = PostMessageW(hwnd, WM_CANCEL_MEM_RELEASE, WPARAM(0), LPARAM(0));
+                } else {
+                    // Arm single one-shot 10 s memory-release timer (must be created on UI thread).
+                    let _ = PostMessageW(hwnd, WM_ARM_MEM_RELEASE, WPARAM(0), LPARAM(0));
+                }
+            }
+            let tip = if paused {
+                "Driftframe (Paused)"
+            } else {
+                "Driftframe"
+            };
             update_tray_tip(hwnd, tip);
         }
     }
@@ -439,6 +493,7 @@ impl AppCore {
             conversion: self.converter.snapshot(),
             api_bind: st.api_bind.clone(),
             memory_mb: process_memory_mb(),
+            private_memory_mb: process_private_memory_mb(),
             launch_animation: st.launch_anim.clone(),
         }
     }
@@ -684,6 +739,7 @@ struct UiState {
     trim_track_rect: RECT,
     preview_player: InWindowPreview,
     thumb_cache: std::collections::HashMap<String, Option<HBITMAP>>,
+    thumb_order: std::collections::VecDeque<String>,
     font_title: HFONT,
     font_heading: HFONT,
     font_body: HFONT,
@@ -704,11 +760,25 @@ impl UiState {
             return *entry;
         }
         let bmp = load_bmp_hbitmap(path);
+        // Strictly bound in-memory GDI thumbnail bitmaps.
+        while self.thumb_cache.len() >= MAX_THUMB_CACHE {
+            if let Some(old_key) = self.thumb_order.pop_front() {
+                if let Some(Some(old_bmp)) = self.thumb_cache.remove(&old_key) {
+                    unsafe {
+                        let _ = DeleteObject(old_bmp);
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+        self.thumb_order.push_back(path.to_string());
         self.thumb_cache.insert(path.to_string(), bmp);
         bmp
     }
 
     fn clear_thumb_bitmaps(&mut self) {
+        self.thumb_order.clear();
         unsafe {
             for (_, v) in self.thumb_cache.drain() {
                 if let Some(b) = v {
@@ -2232,6 +2302,26 @@ unsafe extern "system" fn ui_wndproc(
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
+        WM_ARM_MEM_RELEASE => {
+            let (paused, reason) = ui.core.compute_effective_pause();
+            if paused && !matches!(reason.as_deref(), Some("session_locked_or_asleep")) {
+                let already_unloaded = ui
+                    .core
+                    .renderer
+                    .lock()
+                    .as_ref()
+                    .map(|r| r.metrics().unloaded)
+                    .unwrap_or(true);
+                if !already_unloaded {
+                    SetTimer(hwnd, TIMER_MEM_RELEASE_ID, MEM_RELEASE_DELAY_MS, None);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CANCEL_MEM_RELEASE => {
+            let _ = KillTimer(hwnd, TIMER_MEM_RELEASE_ID);
+            LRESULT(0)
+        }
         WM_SHOW_UI => {
             let _ = ShowWindow(hwnd, SW_RESTORE);
             let _ = SetForegroundWindow(hwnd);
@@ -2327,7 +2417,16 @@ unsafe extern "system" fn ui_wndproc(
             LRESULT(0)
         }
         WM_TIMER => {
-            if wparam.0 == TIMER_LAUNCH_ANIM_ID {
+            if wparam.0 == TIMER_MEM_RELEASE_ID {
+                // One-shot: kill immediately so zero idle ticks run after unload.
+                let _ = KillTimer(hwnd, TIMER_MEM_RELEASE_ID);
+                let (paused, _) = ui.core.compute_effective_pause();
+                if paused {
+                    if let Some(ref r) = *ui.core.renderer.lock() {
+                        r.send(RenderCmd::ReleaseMemory("out_of_focus_10s".to_string()));
+                    }
+                }
+            } else if wparam.0 == TIMER_LAUNCH_ANIM_ID {
                 let needs_paint = ui.launch_animator.on_tick(hwnd);
                 ui.core.state.lock().launch_anim = ui.launch_animator.status.clone();
                 if needs_paint {
@@ -2471,6 +2570,7 @@ unsafe extern "system" fn ui_wndproc(
             ui._fg_monitor = None;
             let _ = KillTimer(hwnd, TIMER_UI_REFRESH_ID);
             let _ = KillTimer(hwnd, TIMER_RECOVER_ID);
+            let _ = KillTimer(hwnd, TIMER_MEM_RELEASE_ID);
             let _ = WTSUnRegisterSessionNotification(hwnd);
             remove_tray_icon(hwnd);
             ui.core.converter.cancel();
@@ -2750,6 +2850,7 @@ fn main() {
             trim_track_rect: RECT::default(),
             preview_player: InWindowPreview::new(),
             thumb_cache: std::collections::HashMap::new(),
+            thumb_order: std::collections::VecDeque::new(),
             font_title: HFONT::default(),
             font_heading: HFONT::default(),
             font_body: HFONT::default(),

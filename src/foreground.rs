@@ -185,3 +185,73 @@ pub fn classify_foreground_window(own_ui_hwnd: HWND) -> ForegroundState {
         ForegroundState::AppInFront(label)
     }
 }
+
+/// Event-driven check: returns true if the current foreground window is a non-shell,
+/// non-Driftframe visible window covering the full bounds of its monitor (fullscreen game,
+/// video player, or borderless fullscreen app). Never scans all windows continuously.
+pub fn is_fullscreen_foreground(own_ui_hwnd: HWND) -> bool {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongW, GetWindowRect, IsIconic, IsWindowVisible, GWL_EXSTYLE, GWL_STYLE,
+        WS_CAPTION, WS_EX_TOOLWINDOW, WS_MAXIMIZE,
+    };
+
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() || fg == own_ui_hwnd {
+            return false;
+        }
+        let root = GetAncestor(fg, GA_ROOT);
+        let target = if !root.0.is_null() { root } else { fg };
+        if !own_ui_hwnd.0.is_null() && target == own_ui_hwnd {
+            return false;
+        }
+        if !IsWindowVisible(target).as_bool() || IsIconic(target).as_bool() {
+            return false;
+        }
+        let ex_style = GetWindowLongW(target, GWL_EXSTYLE) as u32;
+        if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+            return false;
+        }
+        let cls = get_window_class(target);
+        if matches!(
+            cls.as_str(),
+            "Progman"
+                | "WorkerW"
+                | "SHELLDLL_DefView"
+                | "SysListView32"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+        ) {
+            return false;
+        }
+        let mut wr = RECT::default();
+        if GetWindowRect(target, &mut wr).is_err() {
+            return false;
+        }
+        let hmon = MonitorFromWindow(target, MONITOR_DEFAULTTOPRIMARY);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            return false;
+        }
+        let mr = mi.rcMonitor;
+        let covers_monitor =
+            wr.left <= mr.left && wr.top <= mr.top && wr.right >= mr.right && wr.bottom >= mr.bottom;
+        if !covers_monitor {
+            return false;
+        }
+        // Treat a normal maximized window with a title bar as a regular app (10s unload delay);
+        // treat captionless/exclusive/borderless fullscreen windows as true fullscreen (immediate unload).
+        let style = GetWindowLongW(target, GWL_STYLE) as u32;
+        if (style & WS_CAPTION.0) != 0 && (style & WS_MAXIMIZE.0) != 0 {
+            return false;
+        }
+        true
+    }
+}

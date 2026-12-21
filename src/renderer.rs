@@ -21,7 +21,8 @@ use windows::Win32::Graphics::Direct3D::{
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
     ID3D11PixelShader, ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
-    ID3D11Texture2D, ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE,
+    ID3D11Texture2D, ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET,
+    D3D11_BIND_SHADER_RESOURCE,
     D3D11_BUFFER_DESC, D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_WRITE,
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
     D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_WRITE_DISCARD,
@@ -170,6 +171,11 @@ pub struct PlaybackMetrics {
     pub present_calls: u64,
     pub renderer_ticks: u64,
     pub active_renderers: u32,
+    pub unloaded: bool,
+    pub unload_count: u64,
+    pub last_unload_reason: Option<String>,
+    pub last_resume_ms: f64,
+    pub queued_cmds: usize,
     pub dropped_frames: u64,
     pub loop_count: u64,
     pub last_loop_gap_ms: f64,
@@ -199,6 +205,11 @@ impl Default for PlaybackMetrics {
             present_calls: 0,
             renderer_ticks: 0,
             active_renderers: 0,
+            unloaded: false,
+            unload_count: 0,
+            last_unload_reason: None,
+            last_resume_ms: 0.0,
+            queued_cmds: 0,
             dropped_frames: 0,
             loop_count: 0,
             last_loop_gap_ms: 0.0,
@@ -221,6 +232,9 @@ pub enum RenderCmd {
         end: Option<f64>,
     },
     SetPaused(bool, Option<String>),
+    /// Unload decoders, staged prebuffer, and 4K GPU playback textures, keeping only
+    /// one downscaled still (<= 1280x720) so the desktop never flashes.
+    ReleaseMemory(String),
     Resize {
         width: u32,
         height: u32,
@@ -835,13 +849,139 @@ fn high_res_wait(timer: HANDLE, duration: Duration) {
     thread::sleep(duration);
 }
 
+/// Renders `slot` once into a compact downscaled BGRA texture (<= 1280x720) using the
+/// existing HLSL shader so the desktop retains the last frame with minimal VRAM (< 3.7 MB).
+fn capture_downscaled_still(d3d: &D3DContext, slot: &GpuFrameSlot) -> Option<GpuFrameSlot> {
+    let rot_steps = ((slot.rotation_deg % 360) + 360) % 360 / 90;
+    let (src_w, src_h) = if rot_steps % 2 == 1 {
+        (slot.height.max(1) as f64, slot.width.max(1) as f64)
+    } else {
+        (slot.width.max(1) as f64, slot.height.max(1) as f64)
+    };
+    let scale = (1280.0 / src_w).min(720.0 / src_h).min(1.0);
+    let tw = ((src_w * scale).round() as i32).max(1);
+    let th = ((src_h * scale).round() as i32).max(1);
+
+    let _g = d3d.lock.mutex.lock();
+    let tdesc = D3D11_TEXTURE2D_DESC {
+        Width: tw as u32,
+        Height: th as u32,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+
+    unsafe {
+        let mut tex: Option<ID3D11Texture2D> = None;
+        d3d.device.CreateTexture2D(&tdesc, None, Some(&mut tex)).ok()?;
+        let tex = tex?;
+
+        let mut rtv: Option<ID3D11RenderTargetView> = None;
+        d3d.device
+            .CreateRenderTargetView(&tex, None, Some(&mut rtv))
+            .ok()?;
+        let rtv = rtv?;
+
+        let srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            ViewDimension: windows::Win32::Graphics::Direct3D::D3D11_SRV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: 1,
+                },
+            },
+        };
+        let mut srv0: Option<ID3D11ShaderResourceView> = None;
+        d3d.device
+            .CreateShaderResourceView(&tex, Some(&srv_desc), Some(&mut srv0))
+            .ok()?;
+        let srv0 = srv0?;
+
+        let params = ShaderParams {
+            uv_scale: [1.0, 1.0],
+            uv_offset: [0.0, 0.0],
+            rotation_steps: rot_steps,
+            color_space: slot.color_space,
+            color_range: slot.color_range,
+            input_mode: if slot.format == LW_FMT_CPU_BGRA { 1 } else { 0 },
+        };
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        if d3d
+            .context
+            .Map(&d3d.cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+            .is_ok()
+        {
+            std::ptr::copy_nonoverlapping(
+                &params as *const _ as *const u8,
+                mapped.pData as *mut u8,
+                std::mem::size_of::<ShaderParams>(),
+            );
+            d3d.context.Unmap(&d3d.cb, 0);
+        }
+
+        let clear = [0.0f32, 0.0, 0.0, 1.0];
+        d3d.context.ClearRenderTargetView(&rtv, &clear);
+        d3d.context.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+        let vp = windows::Win32::Graphics::Direct3D11::D3D11_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: tw as f32,
+            Height: th as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        d3d.context.RSSetViewports(Some(&[vp]));
+        d3d.context
+            .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+        d3d.context.IASetInputLayout(None);
+        d3d.context.VSSetShader(&d3d.vs, None);
+        d3d.context.PSSetShader(&d3d.ps, None);
+        d3d.context.PSSetConstantBuffers(0, Some(&[Some(d3d.cb.clone())]));
+        d3d.context
+            .PSSetSamplers(0, Some(&[Some(d3d.sampler.clone())]));
+        let srvs = if let Some(s1) = slot.srv1.as_ref() {
+            [Some(slot.srv0.clone()), Some(s1.clone())]
+        } else {
+            [Some(slot.srv0.clone()), None]
+        };
+        d3d.context.PSSetShaderResources(0, Some(&srvs));
+        d3d.context.Draw(4, 0);
+        d3d.context.PSSetShaderResources(0, Some(&[None, None]));
+        d3d.context.OMSetRenderTargets(None, None);
+        drop(rtv);
+
+        Some(GpuFrameSlot {
+            tex,
+            srv0,
+            srv1: None,
+            width: tw,
+            height: th,
+            format: LW_FMT_CPU_BGRA, // pixel shader treats as BGRA directly
+            color_space: 0,
+            color_range: 1,
+            rotation_deg: 0,
+            pts_sec: slot.pts_sec,
+            duration_sec: slot.duration_sec,
+        })
+    }
+}
+
 fn spawn_prebuffer_worker(
     d3d: Arc<D3DContext>,
     path: String,
     trim_start: f64,
     cancel: Arc<AtomicBool>,
     out_slot: Arc<Mutex<Option<StagedLoop>>>,
-) {
+) -> JoinHandle<()> {
     thread::spawn(move || {
         if cancel.load(Ordering::Relaxed) {
             return;
@@ -868,7 +1008,20 @@ fn spawn_prebuffer_worker(
                 }
             }
         }
-    });
+    })
+}
+
+fn stop_prebuffer(
+    cancel: &Arc<AtomicBool>,
+    join: &mut Option<JoinHandle<()>>,
+    staged: &Arc<Mutex<Option<StagedLoop>>>,
+) {
+    cancel.store(true, Ordering::SeqCst);
+    *staged.lock() = None;
+    if let Some(j) = join.take() {
+        let _ = j.join();
+    }
+    *staged.lock() = None;
 }
 
 fn resize_swapchain(d3d: &mut D3DContext, width: u32, height: u32) {
@@ -890,6 +1043,8 @@ fn resize_swapchain(d3d: &mut D3DContext, width: u32, height: u32) {
     }
 }
 
+const MAX_CMD_QUEUE: usize = 16;
+
 struct CmdQueue {
     items: Mutex<VecDeque<RenderCmd>>,
     cv: Condvar,
@@ -903,8 +1058,39 @@ impl CmdQueue {
         }
     }
     fn push(&self, cmd: RenderCmd) {
-        self.items.lock().push_back(cmd);
+        let mut q = self.items.lock();
+        // Coalesce idempotent/stateful commands so queue remains strictly bounded.
+        match cmd {
+            RenderCmd::SetPaused(_, _) => {
+                q.retain(|c| !matches!(c, RenderCmd::SetPaused(_, _)));
+            }
+            RenderCmd::ReleaseMemory(_) => {
+                q.retain(|c| !matches!(c, RenderCmd::ReleaseMemory(_)));
+            }
+            RenderCmd::SetFitMode(_) => {
+                q.retain(|c| !matches!(c, RenderCmd::SetFitMode(_)));
+            }
+            RenderCmd::SetTrim { .. } => {
+                q.retain(|c| !matches!(c, RenderCmd::SetTrim { .. }));
+            }
+            RenderCmd::Resize { .. } => {
+                q.retain(|c| !matches!(c, RenderCmd::Resize { .. }));
+            }
+            _ => {}
+        }
+        while q.len() >= MAX_CMD_QUEUE {
+            // Preserve Shutdown if present; drop oldest non-shutdown item.
+            if let Some(idx) = q.iter().position(|c| !matches!(c, RenderCmd::Shutdown)) {
+                q.remove(idx);
+            } else {
+                break;
+            }
+        }
+        q.push_back(cmd);
         self.cv.notify_one();
+    }
+    fn len(&self) -> usize {
+        self.items.lock().len()
     }
     fn pop_blocking(&self) -> RenderCmd {
         let mut q = self.items.lock();
@@ -970,9 +1156,15 @@ impl RendererHandle {
 
             let mut primary: Option<DecoderHandle> = None;
             let mut current_slot: Option<GpuFrameSlot> = None;
+            let mut frozen_still: Option<GpuFrameSlot> = None;
             let staged: Arc<Mutex<Option<StagedLoop>>> = Arc::new(Mutex::new(None));
             let mut staged_cancel = Arc::new(AtomicBool::new(false));
+            let mut prebuffer_join: Option<JoinHandle<()>> = None;
             let mut prebuffer_started = false;
+            let mut unloaded = false;
+            let mut unload_count: u64 = 0;
+            let mut last_unload_reason: Option<String> = None;
+            let mut last_resume_ms: f64 = 0.0;
 
             let mut loop_origin_instant = Instant::now();
             let mut loop_origin_pts = 0.0f64;
@@ -1040,6 +1232,7 @@ impl RendererHandle {
                 m.present_calls = present_calls;
                 m.renderer_ticks = renderer_ticks;
                 m.active_renderers = ACTIVE_RENDERERS.load(Ordering::SeqCst);
+                m.queued_cmds = queue_bg.len();
                 m.dropped_frames = dropped_frames;
                 m.loop_count = loop_count;
                 m.last_loop_gap_ms = last_loop_gap_ms;
@@ -1048,7 +1241,14 @@ impl RendererHandle {
             };
 
             loop {
-                // When idle or paused, BLOCK completely on Condvar (0 decode, 0 present, 0 ticks!).
+                let mut m_un = metrics_bg.lock();
+                m_un.unloaded = unloaded;
+                m_un.unload_count = unload_count;
+                m_un.last_unload_reason = last_unload_reason.clone();
+                m_un.last_resume_ms = last_resume_ms;
+                drop(m_un);
+
+                // When idle, unloaded, or paused, BLOCK completely on Condvar (0 decode, 0 present, 0 ticks!).
                 let first_cmd = if primary.is_none() || paused {
                     current_presented_fps = 0.0;
                     update_metrics(
@@ -1091,10 +1291,12 @@ impl RendererHandle {
                             trim_end: te,
                             fit_mode: fm,
                         } => {
-                            staged_cancel.store(true, Ordering::Relaxed);
-                            *staged.lock() = None;
+                            stop_prebuffer(&staged_cancel, &mut prebuffer_join, &staged);
                             primary = None;
                             current_slot = None;
+                            frozen_still = None;
+                            unloaded = false;
+                            last_unload_reason = None;
                             prebuffer_started = false;
 
                             cur_path = Some(path.clone());
@@ -1158,13 +1360,13 @@ impl RendererHandle {
                                     // Only spin up loop prebuffer worker if NOT paused.
                                     if primary.is_some() && !paused {
                                         staged_cancel = Arc::new(AtomicBool::new(false));
-                                        spawn_prebuffer_worker(
+                                        prebuffer_join = Some(spawn_prebuffer_worker(
                                             Arc::clone(&d3d),
                                             path,
                                             trim_start,
                                             Arc::clone(&staged_cancel),
                                             Arc::clone(&staged),
-                                        );
+                                        ));
                                         prebuffer_started = true;
                                     }
                                 }
@@ -1175,44 +1377,126 @@ impl RendererHandle {
                         }
                         RenderCmd::SetFitMode(fm) => {
                             fit_mode = fm;
-                            // Re-render current static frame once only if user changed Fit/Fill.
+                            // Re-render active frame or compact downscaled still once.
                             if let Some(ref s) = current_slot {
                                 draw_and_present(&d3d, s, fit_mode);
+                                present_calls += 1;
+                            } else if let Some(ref still) = frozen_still {
+                                draw_and_present(&d3d, still, fit_mode);
                                 present_calls += 1;
                             }
                         }
                         RenderCmd::SetTrim { start, end } => {
                             trim_start = start.max(0.0);
                             trim_end = end.filter(|&e| e > trim_start + 0.1);
-                            staged_cancel.store(true, Ordering::Relaxed);
-                            *staged.lock() = None;
+                            stop_prebuffer(&staged_cancel, &mut prebuffer_join, &staged);
                             prebuffer_started = false;
-                            if !paused {
+                            if !paused && !unloaded {
                                 if let Some(ref p) = cur_path {
                                     staged_cancel = Arc::new(AtomicBool::new(false));
-                                    spawn_prebuffer_worker(
+                                    prebuffer_join = Some(spawn_prebuffer_worker(
                                         Arc::clone(&d3d),
                                         p.clone(),
                                         trim_start,
                                         Arc::clone(&staged_cancel),
                                         Arc::clone(&staged),
-                                    );
+                                    ));
                                     prebuffer_started = true;
                                 }
                             }
+                        }
+                        RenderCmd::ReleaseMemory(reason) => {
+                            stop_prebuffer(&staged_cancel, &mut prebuffer_join, &staged);
+                            prebuffer_started = false;
+
+                            // Preserve one compact downscaled still (<= 1280x720) so the desktop
+                            // never flashes if visible around foreground windows.
+                            if frozen_still.is_none() {
+                                if let Some(ref s) = current_slot {
+                                    frozen_still = capture_downscaled_still(&d3d, s);
+                                }
+                            }
+
+                            let had_resources = primary.is_some() || current_slot.is_some();
+                            drop(primary.take());
+                            drop(current_slot.take());
+
+                            if had_resources {
+                                unsafe {
+                                    let _g = d3d.lock.mutex.lock();
+                                    d3d.context.ClearState();
+                                    d3d.context.Flush();
+                                }
+                                unload_count += 1;
+                            }
+                            unloaded = cur_path.is_some();
+                            last_unload_reason = Some(reason);
+                            current_presented_fps = 0.0;
+                            metrics_bg.lock().unloaded = unloaded;
+                            metrics_bg.lock().unload_count = unload_count;
+                            metrics_bg.lock().last_unload_reason = last_unload_reason.clone();
                         }
                         RenderCmd::SetPaused(p, reason) => {
                             let was_paused = paused;
                             paused = p;
                             pause_reason = if p { reason } else { None };
                             if paused {
-                                // Stop background prebuffer decode immediately while paused.
-                                staged_cancel.store(true, Ordering::Relaxed);
-                                *staged.lock() = None;
+                                stop_prebuffer(&staged_cancel, &mut prebuffer_join, &staged);
                                 prebuffer_started = false;
                                 current_presented_fps = 0.0;
                             } else if was_paused && !paused {
-                                // Resync clock cleanly at exact saved playhead (no burst drops!).
+                                let resume_t0 = Instant::now();
+                                if primary.is_none() {
+                                    if let Some(ref path) = cur_path.clone() {
+                                        match open_decoder(&d3d, path) {
+                                            Ok(dec) => {
+                                                unsafe {
+                                                    source_w = lw_ff_width(dec.ptr);
+                                                    source_h = lw_ff_height(dec.ptr);
+                                                    source_fps = lw_ff_fps(dec.ptr).max(1.0);
+                                                    duration_sec = lw_ff_duration(dec.ptr);
+                                                    hw_accel = lw_ff_is_hw(dec.ptr) != 0;
+                                                    let dn = lw_ff_decoder_name(dec.ptr);
+                                                    decoder_name = if dn.is_null() {
+                                                        String::new()
+                                                    } else {
+                                                        CStr::from_ptr(dn)
+                                                            .to_string_lossy()
+                                                            .to_string()
+                                                    };
+                                                    let seek_pos = cur_pos_sec.max(trim_start);
+                                                    if seek_pos > 0.05 {
+                                                        let _ = lw_ff_seek(dec.ptr, seek_pos);
+                                                    }
+                                                }
+                                                primary = Some(dec);
+                                                unloaded = false;
+                                                if let Some(ref pdec) = primary {
+                                                    decode_calls += 1;
+                                                    if read_one_slot(&d3d, pdec, &mut current_slot)
+                                                        .is_ok()
+                                                    {
+                                                        if let Some(ref s) = current_slot {
+                                                            cur_pos_sec = s.pts_sec;
+                                                            draw_and_present(&d3d, s, fit_mode);
+                                                            present_calls += 1;
+                                                            total_frames += 1;
+                                                            frozen_still = None;
+                                                            last_resume_ms =
+                                                                resume_t0.elapsed().as_secs_f64()
+                                                                    * 1000.0;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            Err(e) => {
+                                                last_error = Some(e);
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    last_resume_ms = resume_t0.elapsed().as_secs_f64() * 1000.0;
+                                }
                                 loop_origin_instant = Instant::now();
                                 loop_origin_pts = cur_pos_sec;
                                 fps_window_start = Instant::now();
@@ -1221,13 +1505,13 @@ impl RendererHandle {
                                 if primary.is_some() && !prebuffer_started {
                                     if let Some(ref path) = cur_path {
                                         staged_cancel = Arc::new(AtomicBool::new(false));
-                                        spawn_prebuffer_worker(
+                                        prebuffer_join = Some(spawn_prebuffer_worker(
                                             Arc::clone(&d3d),
                                             path.clone(),
                                             trim_start,
                                             Arc::clone(&staged_cancel),
                                             Arc::clone(&staged),
-                                        );
+                                        ));
                                         prebuffer_started = true;
                                     }
                                 }
@@ -1235,56 +1519,60 @@ impl RendererHandle {
                         }
                         RenderCmd::Resize { width: nw, height: nh } => {
                             if nw > 0 && nh > 0 && (nw != d3d.width || nh != d3d.height) {
+                                stop_prebuffer(&staged_cancel, &mut prebuffer_join, &staged);
+                                prebuffer_started = false;
                                 if let Ok(fresh) = create_d3d_context(hwnd, nw, nh) {
-                                    staged_cancel.store(true, Ordering::Relaxed);
-                                    *staged.lock() = None;
                                     primary = None;
                                     current_slot = None;
-                                    prebuffer_started = false;
+                                    frozen_still = None;
                                     d3d = Arc::new(fresh);
-                                    if let Some(ref p) = cur_path {
-                                        if let Ok(dec) = open_decoder(&d3d, p) {
-                                            unsafe {
-                                                let _ = lw_ff_seek(
-                                                    dec.ptr,
-                                                    cur_pos_sec.max(trim_start),
-                                                );
-                                            }
-                                            primary = Some(dec);
-                                            if let Some(ref pdec) = primary {
-                                                decode_calls += 1;
-                                                if read_one_slot(&d3d, pdec, &mut current_slot)
-                                                    .is_ok()
-                                                {
-                                                    if let Some(ref s) = current_slot {
-                                                        draw_and_present(&d3d, s, fit_mode);
-                                                        present_calls += 1;
-                                                        loop_origin_instant = Instant::now();
-                                                        loop_origin_pts = s.pts_sec;
+                                    if !paused {
+                                        if let Some(ref p) = cur_path {
+                                            if let Ok(dec) = open_decoder(&d3d, p) {
+                                                unsafe {
+                                                    let _ = lw_ff_seek(
+                                                        dec.ptr,
+                                                        cur_pos_sec.max(trim_start),
+                                                    );
+                                                }
+                                                primary = Some(dec);
+                                                if let Some(ref pdec) = primary {
+                                                    decode_calls += 1;
+                                                    if read_one_slot(&d3d, pdec, &mut current_slot)
+                                                        .is_ok()
+                                                    {
+                                                        if let Some(ref s) = current_slot {
+                                                            draw_and_present(&d3d, s, fit_mode);
+                                                            present_calls += 1;
+                                                            loop_origin_instant = Instant::now();
+                                                            loop_origin_pts = s.pts_sec;
+                                                        }
                                                     }
                                                 }
-                                            }
-                                            if !paused {
+                                                unloaded = false;
                                                 staged_cancel = Arc::new(AtomicBool::new(false));
-                                                spawn_prebuffer_worker(
+                                                prebuffer_join = Some(spawn_prebuffer_worker(
                                                     Arc::clone(&d3d),
                                                     p.clone(),
                                                     trim_start,
                                                     Arc::clone(&staged_cancel),
                                                     Arc::clone(&staged),
-                                                );
+                                                ));
                                                 prebuffer_started = true;
                                             }
                                         }
+                                    } else {
+                                        unloaded = cur_path.is_some();
                                     }
                                 }
                             }
                         }
                         RenderCmd::Stop => {
-                            staged_cancel.store(true, Ordering::Relaxed);
-                            *staged.lock() = None;
+                            stop_prebuffer(&staged_cancel, &mut prebuffer_join, &staged);
                             primary = None;
                             current_slot = None;
+                            frozen_still = None;
+                            unloaded = false;
                             prebuffer_started = false;
                             cur_path = None;
                             paused = false;
@@ -1399,14 +1687,15 @@ impl RendererHandle {
                             loop_origin_instant = now;
                         }
                         if let Some(ref p) = cur_path {
+                            stop_prebuffer(&staged_cancel, &mut prebuffer_join, &staged);
                             staged_cancel = Arc::new(AtomicBool::new(false));
-                            spawn_prebuffer_worker(
+                            prebuffer_join = Some(spawn_prebuffer_worker(
                                 Arc::clone(&d3d),
                                 p.clone(),
                                 trim_start,
                                 Arc::clone(&staged_cancel),
                                 Arc::clone(&staged),
-                            );
+                            ));
                             prebuffer_started = true;
                         }
                     } else {
@@ -1461,24 +1750,25 @@ impl RendererHandle {
 
                     if !prebuffer_started {
                         if let Some(ref p) = cur_path {
+                            stop_prebuffer(&staged_cancel, &mut prebuffer_join, &staged);
                             staged_cancel = Arc::new(AtomicBool::new(false));
-                            spawn_prebuffer_worker(
+                            prebuffer_join = Some(spawn_prebuffer_worker(
                                 Arc::clone(&d3d),
                                 p.clone(),
                                 trim_start,
                                 Arc::clone(&staged_cancel),
                                 Arc::clone(&staged),
-                            );
+                            ));
                             prebuffer_started = true;
                         }
                     }
                 }
             }
 
-            staged_cancel.store(true, Ordering::Relaxed);
-            *staged.lock() = None;
+            stop_prebuffer(&staged_cancel, &mut prebuffer_join, &staged);
             drop(primary);
             drop(current_slot);
+            drop(frozen_still);
             if !timer.is_invalid() {
                 unsafe {
                     let _ = windows::Win32::Foundation::CloseHandle(timer);
