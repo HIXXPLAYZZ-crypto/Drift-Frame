@@ -21,6 +21,7 @@ fn main() {
             "AppKit",
             "Foundation",
             "AVFoundation",
+            "CoreGraphics",
             "CoreMedia",
             "CoreVideo",
             "QuartzCore",

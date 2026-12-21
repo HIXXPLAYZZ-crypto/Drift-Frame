@@ -2,6 +2,7 @@
 
 #import <AVFoundation/AVFoundation.h>
 #import <AppKit/AppKit.h>
+#import <CoreGraphics/CoreGraphics.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
@@ -9,6 +10,9 @@
 #import <ServiceManagement/ServiceManagement.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <mach/mach.h>
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
 
 @interface DfDesktopWindow : NSWindow
 @end
@@ -268,12 +272,12 @@ static void copy_cstr(char *dst, int len, NSString *src) {
             NSWindowCollectionBehaviorCanJoinAllSpaces |
             NSWindowCollectionBehaviorStationary |
             NSWindowCollectionBehaviorIgnoresCycle;
-        self.desktopWindow.wantsLayer = YES;
 
         CALayer *root = [CALayer layer];
         root.frame = self.desktopWindow.contentView.bounds;
         root.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
         self.desktopWindow.contentView.layer = root;
+        self.desktopWindow.contentView.wantsLayer = YES;
 
         self.stillLayer = [CALayer layer];
         self.stillLayer.frame = root.bounds;

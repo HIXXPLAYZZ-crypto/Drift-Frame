@@ -20,8 +20,11 @@ if [[ "$ARCH" != "arm64" ]]; then
   echo "WARNING: Host architecture is $ARCH; building for $TARGET." >&2
 fi
 
+echo "=== Building driftframe-macos ($TARGET) ==="
 rustup target add "$TARGET" >/dev/null 2>&1 || true
 cargo build --release --locked -p driftframe-macos --target "$TARGET"
+
+echo "=== Assembling Driftframe.app ==="
 
 DIST="$REPO_ROOT/dist"
 APP="$DIST/Driftframe.app"
