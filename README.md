@@ -8,8 +8,8 @@ Native Windows 11 x64 live video wallpaper app built in Rust with Direct3D 11 + 
 |---|---|---|
 | **Windows 11 x64 (Installer)** | [`Driftframe-Setup.exe`](https://github.com/HIXXPLAYZZ-crypto/Drift-Frame/raw/main/Driftframe-Setup.exe) | Built & desktop-tested (Win 11 Build `26300`) |
 | **Windows 11 x64 (Portable)** | [`portable/`](portable/) | Keep `LiveWallpaper.exe`, `ffmpeg.exe`, 7 FFmpeg DLLs, `THIRD_PARTY_NOTICES.md`, and `licenses/FFMPEG-LICENSE.txt` together |
-| **macOS Apple Silicon (13+, unsigned `.dmg`)** | [`Driftframe-macos-arm64-unsigned`](https://github.com/HIXXPLAYZZ-crypto/Drift-Frame/actions/runs/50771258232#artifacts) | Compiled on `macos-15` (unsigned, not desktop-tested; GitHub sign-in required for CI artifacts) |
-| **Linux x86_64 (KDE Plasma 6 Wayland)** | [`driftframe-linux-x86_64`](https://github.com/HIXXPLAYZZ-crypto/Drift-Frame/actions/runs/50771258232#artifacts) | Compiled on `ubuntu-24.04` (not desktop-tested; GitHub sign-in required for CI artifacts) |
+| **macOS Apple Silicon (13+, ad-hoc signed, unnotarized `.dmg`)** | [`Driftframe-macos-arm64-unsigned`](https://github.com/HIXXPLAYZZ-crypto/Drift-Frame/actions/runs/50775074072#artifacts) | Compiled & ad-hoc sealed on `macos-15` (not notarized / not desktop-tested; GitHub sign-in required for CI artifacts) |
+| **Linux x86_64 (KDE Plasma 6 Wayland)** | [`driftframe-linux-x86_64`](https://github.com/HIXXPLAYZZ-crypto/Drift-Frame/actions/runs/50775074072#artifacts) | Compiled on `ubuntu-24.04` (not desktop-tested; GitHub sign-in required for CI artifacts) |
 
 See [`PORTS.md`](PORTS.md) for the full support matrix, platform limits, and Linux install/uninstall steps.
 
